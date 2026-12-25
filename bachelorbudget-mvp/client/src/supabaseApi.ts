@@ -1,0 +1,1198 @@
+import { supabase, supabaseProjectId, supabaseUrl, checkClientSupabaseHealth } from './supabase';
+
+export type ApiErrorCtor = new (message: string, status: number) => Error & { status: number };
+
+type Currency = 'INR' | 'USD' | 'EUR' | 'GBP' | 'AED' | 'CAD' | 'AUD';
+type PaymentMode = 'UPI' | 'Cash' | 'Credit Card' | 'Debit Card' | 'Net Banking' | 'Wallet';
+type ParticipantShare = { name: string; amount: number };
+
+const CURRENCIES: Currency[] = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'CAD', 'AUD'];
+const DEFAULT_WARNING_THRESHOLD = 80;
+
+// Approximate fallback conversion rates relative to 1 INR (used in cloud browser mode)
+const RATES_FROM_INR: Record<Currency, number> = {
+  INR: 1,
+  USD: 0.0119,
+  EUR: 0.0110,
+  GBP: 0.0094,
+  AED: 0.0437,
+  CAD: 0.0165,
+  AUD: 0.0182,
+};
+
+function roundMoney(n: number): number {
+  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+}
+
+function convertCurrency(amount: number, from: Currency, to: Currency): number {
+  if (from === to) return roundMoney(amount);
+  const inInr = amount / (RATES_FROM_INR[from] || 1);
+  return roundMoney(inInr * (RATES_FROM_INR[to] || 1));
+}
+
+function dateKeyLocal(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function daysInMonth(year: number, monthIndex0: number): number {
+  return new Date(year, monthIndex0 + 1, 0).getDate();
+}
+
+function priorMonthKey(month: string): string {
+  const [y, m] = month.split('-').map(Number);
+  const d = new Date(y, m - 2, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function splitEqual(amount: number, participants: string[]): ParticipantShare[] {
+  const uniq = [...new Set(participants.map(p => p.trim()).filter(Boolean))];
+  if (!uniq.length) return [];
+  const cents = Math.round(amount * 100);
+  const each = Math.floor(cents / uniq.length);
+  const rem = cents - each * uniq.length;
+  return uniq.map((name, idx) => ({
+    name,
+    amount: (each + (idx < rem ? 1 : 0)) / 100,
+  }));
+}
+
+function personalShareOf(expense: {
+  shared: boolean;
+  amount: number;
+  shares: ParticipantShare[];
+  people: string[];
+}): number {
+  if (!expense.shared) return Number(expense.amount);
+  const shares = expense.shares?.length
+    ? expense.shares
+    : splitEqual(Number(expense.amount), ['Me', ...(expense.people || [])]);
+  const mine = shares.find(s => s.name.toLowerCase() === 'me');
+  return mine ? Number(mine.amount) : Number(expense.amount);
+}
+
+function mapExpenseRow(row: Record<string, unknown>) {
+  return {
+    id: Number(row.id),
+    title: String(row.title ?? ''),
+    amount: Number(row.amount ?? 0),
+    currency: (row.currency as Currency) || 'INR',
+    category: String(row.category ?? 'Other'),
+    date: String(row.date ?? '').slice(0, 10),
+    note: String(row.note ?? ''),
+    shared: Boolean(row.shared),
+    people: Array.isArray(row.people) ? row.people : [],
+    shares: Array.isArray(row.shares) ? row.shares : [],
+    payer: String(row.payer ?? 'Me'),
+    splitMethod: (row.split_method === 'custom' ? 'custom' : 'equal') as 'equal' | 'custom',
+    householdId: row.household_id === null || row.household_id === undefined ? null : Number(row.household_id),
+    accountId: row.account_id === null || row.account_id === undefined ? null : Number(row.account_id),
+    type: (row.type === 'income' ? 'income' : 'expense') as 'expense' | 'income',
+    paymentMode: (String(row.payment_mode || 'UPI')) as PaymentMode,
+    upiApp: row.upi_app ? String(row.upi_app) : null,
+    upiReference: row.upi_reference ? String(row.upi_reference) : null,
+    source: (row.source === 'csv' ? 'csv' : 'manual') as 'manual' | 'csv',
+  };
+}
+
+function parseJsonBody(init?: RequestInit): Record<string, unknown> {
+  if (!init?.body || typeof init.body !== 'string') return {};
+  try {
+    return JSON.parse(init.body) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+function csvCell(value: unknown): string {
+  const text = String(value ?? '');
+  const safeText = /^[\s]*[=+\-@]/.test(text) ? `'${text}` : text;
+  return `"${safeText.replace(/"/g, '""')}"`;
+}
+
+function defaultPresetsForVibe(vibe: string) {
+  if (vibe === 'First Job') {
+    return [
+      { title: 'Filter Coffee', amount: 30, category: 'Food & drinks', payment_mode: 'UPI', display_order: 1 },
+      { title: 'Office Lunch', amount: 150, category: 'Food & drinks', payment_mode: 'UPI', display_order: 2 },
+      { title: 'Cab / Metro', amount: 80, category: 'Transport', payment_mode: 'UPI', display_order: 3 },
+      { title: 'Mobile Recharge', amount: 299, category: 'Mobile recharge', payment_mode: 'UPI', display_order: 4 },
+      { title: 'Groceries', amount: 350, category: 'Groceries', payment_mode: 'UPI', display_order: 5 },
+    ];
+  }
+  if (vibe === 'Hostel / PG') {
+    return [
+      { title: 'Chai & Samosa', amount: 30, category: 'Food & drinks', payment_mode: 'UPI', display_order: 1 },
+      { title: 'Mess / Tiffin', amount: 90, category: 'Food & drinks', payment_mode: 'UPI', display_order: 2 },
+      { title: 'Laundry', amount: 60, category: 'Laundry', payment_mode: 'Cash', display_order: 3 },
+      { title: 'Auto Fare', amount: 40, category: 'Transport', payment_mode: 'Cash', display_order: 4 },
+      { title: 'Mobile Recharge', amount: 299, category: 'Mobile recharge', payment_mode: 'UPI', display_order: 5 },
+    ];
+  }
+  return [
+    { title: 'Chai / Coffee', amount: 20, category: 'Food & drinks', payment_mode: 'UPI', display_order: 1 },
+    { title: 'Canteen Lunch', amount: 80, category: 'Food & drinks', payment_mode: 'UPI', display_order: 2 },
+    { title: 'Printouts / Xerox', amount: 30, category: 'Stationery & Books', payment_mode: 'Cash', display_order: 3 },
+    { title: 'Auto / Bus Fare', amount: 40, category: 'Transport', payment_mode: 'Cash', display_order: 4 },
+    { title: 'Mobile Recharge', amount: 299, category: 'Mobile recharge', payment_mode: 'UPI', display_order: 5 },
+  ];
+}
+
+// Temporary in-memory store for CSV preview batches in browser mode
+const pendingCsvImports = new Map<string, Array<{
+  title: string;
+  amount: number;
+  currency: Currency;
+  category: string;
+  date: string;
+  note: string;
+  type: 'expense' | 'income';
+  importKey: string;
+}>>();
+
+function parseCsvLine(line: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"' && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function makeCsvKey(row: { date: string; title: string; amount: number; currency: string; type: string }): string {
+  return `csv:${row.date}:${row.title.toLowerCase().trim()}:${row.amount.toFixed(2)}:${row.currency}:${row.type}`;
+}
+
+export function shouldUseSupabaseBackend(): boolean {
+  if (!supabase || !supabaseUrl) return false;
+  const configuredApi = (import.meta.env.VITE_API_URL || '').trim();
+  const explicitMode = (import.meta.env.VITE_USE_SUPABASE || '').trim().toLowerCase();
+  if (explicitMode === 'true' || explicitMode === '1') return true;
+  if (explicitMode === 'false' || explicitMode === '0') return false;
+
+  const isLocalHost = typeof window !== 'undefined'
+    && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
+  // On deployed sites (like Vercel), always use Supabase unless a real non-localhost API URL is configured
+  if (!isLocalHost) {
+    return !configuredApi || /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(configuredApi);
+  }
+  // Locally, if VITE_API_URL is omitted, use Supabase; if set (e.g. localhost:4000/api), keep local Express working
+  return !configuredApi;
+}
+
+export async function supabaseApiResponse(
+  rawPath: string,
+  init: RequestInit | undefined,
+  ApiError: ApiErrorCtor,
+): Promise<Response> {
+  if (!supabase) {
+    throw new ApiError('Supabase is not configured. Check VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.', 500);
+  }
+
+  const method = (init?.method || 'GET').toUpperCase();
+  const [pathPart, queryPart = ''] = rawPath.split('?');
+  const path = pathPart.startsWith('/') ? pathPart : `/${pathPart}`;
+  const query = new URLSearchParams(queryPart);
+  const body = parseJsonBody(init);
+
+  const json = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  const requireUser = async () => {
+    const { data, error } = await supabase!.auth.getSession();
+    if (error || !data.session?.user) {
+      throw new ApiError('Authentication required', 401);
+    }
+    return data.session.user;
+  };
+
+  // ─── Health & Auth ───
+  if (path === '/health' && method === 'GET') {
+    return json({ ok: true, app: 'BachelorBudget Supabase Cloud' });
+  }
+
+  if (path === '/auth/me' && method === 'GET') {
+    const user = await requireUser();
+    return json({ user: { id: user.id, email: user.email || '' } });
+  }
+
+  if (path === '/auth/register' && method === 'POST') {
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (!email || password.length < 8) {
+      throw new ApiError('Enter a valid email and a password of at least 8 characters.', 400);
+    }
+    const { data, error } = await supabase.auth.signUp({ email, password });
+    if (error) {
+      throw new ApiError(error.message, error.status || 400);
+    }
+    if (!data.session || !data.user) {
+      throw new ApiError(
+        'Account created! Please check your email inbox to confirm your address, then switch to Sign in.',
+        409,
+      );
+    }
+    return json({ user: { id: data.user.id, email: data.user.email || email } }, 201);
+  }
+
+  if (path === '/auth/login' && method === 'POST') {
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (!email || !password) {
+      throw new ApiError('Email and password are required.', 400);
+    }
+    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error || !data.user) {
+      throw new ApiError(error?.message || 'Email or password is incorrect', 401);
+    }
+    return json({ user: { id: data.user.id, email: data.user.email || email } });
+  }
+
+  if (path === '/auth/logout' && method === 'POST') {
+    await supabase.auth.signOut();
+    return new Response(null, { status: 204 });
+  }
+
+  // All routes below require an authenticated Supabase session
+  const user = await requireUser();
+  const userEmail = user.email || 'user@finbro.app';
+
+  const getSettingsMap = async (): Promise<Record<string, string>> => {
+    const { data, error } = await supabase!.from('app_settings').select('key,value');
+    if (error) throw new ApiError(error.message, 500);
+    return Object.fromEntries((data || []).map((r: { key: string; value: string }) => [r.key, r.value]));
+  };
+
+  const checkCategoryLimitNudge = async (category: string, date: string, currency: Currency): Promise<string | undefined> => {
+    const month = date.slice(0, 7);
+    const { data: limitRow } = await supabase!
+      .from('app_category_limits')
+      .select('amount_limit,frequency_limit,currency')
+      .eq('category', category)
+      .maybeSingle();
+    if (!limitRow) return undefined;
+
+    const { data: txs } = await supabase!
+      .from('app_expenses')
+      .select('amount,currency,type,shared,shares,people,date')
+      .eq('category', category)
+      .eq('type', 'expense')
+      .gte('date', `${month}-01`)
+      .lte('date', `${month}-31`);
+
+    const rows = (txs || []) as Array<Record<string, unknown>>;
+    const limitCurrency = (limitRow.currency as Currency) || currency;
+    const spent = roundMoney(rows.reduce((sum, row) => {
+      const share = personalShareOf({
+        shared: Boolean(row.shared),
+        amount: Number(row.amount || 0),
+        shares: Array.isArray(row.shares) ? row.shares : [],
+        people: Array.isArray(row.people) ? row.people : [],
+      });
+      return sum + convertCurrency(share, (row.currency as Currency) || 'INR', limitCurrency);
+    }, 0));
+    const cap = Number(limitRow.amount_limit || 0);
+    if (cap > 0 && spent >= cap) {
+      return `Heads up! You've hit your ${category} cap (${spent} / ${cap} ${limitCurrency}).`;
+    }
+    if (limitRow.frequency_limit && rows.length >= Number(limitRow.frequency_limit)) {
+      return `Heads up! You've logged ${category} ${rows.length} times this month (limit: ${limitRow.frequency_limit}).`;
+    }
+    return undefined;
+  };
+
+  // ─── Settings ───
+  if (path === '/settings' && method === 'GET') {
+    const s = await getSettingsMap();
+    return json({
+      monthlyBudget: Number(s.monthlyBudget ?? 0),
+      baseCurrency: 'INR',
+      warningThreshold: Number(s.warningThreshold ?? DEFAULT_WARNING_THRESHOLD),
+      supportedCurrencies: CURRENCIES,
+      username: s.username || userEmail.split('@')[0],
+      preferredCurrency: CURRENCIES.includes(s.preferredCurrency as Currency) ? s.preferredCurrency : 'INR',
+      upiId: s.upiId ?? '',
+      vibe: s.vibe || 'College Student',
+      reminderEnabled: s.reminderEnabled === 'true',
+      reminderTime: s.reminderTime || '21:00',
+    });
+  }
+
+  if (path === '/settings' && method === 'PUT') {
+    const rows: Array<{ owner_id: string; key: string; value: string }> = [];
+    if (body.monthlyBudget !== undefined) rows.push({ owner_id: user.id, key: 'monthlyBudget', value: String(body.monthlyBudget) });
+    if (body.warningThreshold !== undefined) rows.push({ owner_id: user.id, key: 'warningThreshold', value: String(body.warningThreshold) });
+    if (body.username !== undefined && String(body.username).trim()) {
+      rows.push({ owner_id: user.id, key: 'username', value: String(body.username).trim().slice(0, 40) });
+    }
+    if (body.preferredCurrency !== undefined && CURRENCIES.includes(body.preferredCurrency as Currency)) {
+      rows.push({ owner_id: user.id, key: 'preferredCurrency', value: String(body.preferredCurrency) });
+    }
+    if (body.upiId !== undefined) rows.push({ owner_id: user.id, key: 'upiId', value: String(body.upiId).trim().slice(0, 100) });
+    if (body.vibe !== undefined) rows.push({ owner_id: user.id, key: 'vibe', value: String(body.vibe).trim().slice(0, 60) });
+    if (body.reminderEnabled !== undefined) rows.push({ owner_id: user.id, key: 'reminderEnabled', value: String(Boolean(body.reminderEnabled)) });
+    if (body.reminderTime !== undefined) rows.push({ owner_id: user.id, key: 'reminderTime', value: String(body.reminderTime) });
+    if (rows.length) {
+      const { error } = await supabase.from('app_settings').upsert(rows, { onConflict: 'owner_id,key' });
+      if (error) throw new ApiError(error.message, 500);
+    }
+    return json({ ...body, baseCurrency: 'INR', supportedCurrencies: CURRENCIES });
+  }
+
+  // ─── Transactions ───
+  if ((path === '/transactions' || path === '/expenses') && method === 'GET') {
+    const { data, error } = await supabase
+      .from('app_expenses')
+      .select('*')
+      .order('date', { ascending: false })
+      .order('id', { ascending: false });
+    if (error) throw new ApiError(error.message, 500);
+    return json((data || []).map(row => mapExpenseRow(row as Record<string, unknown>)));
+  }
+
+  if ((path === '/transactions' || path === '/expenses') && method === 'POST') {
+    const title = String(body.title || '').trim();
+    const amount = Number(body.amount);
+    if (!title || !Number.isFinite(amount) || amount <= 0) {
+      throw new ApiError('Please enter a description and positive amount.', 400);
+    }
+    const type = body.type === 'income' ? 'income' : 'expense';
+    const shared = type === 'expense' && Boolean(body.shared);
+    const people = shared && Array.isArray(body.people) ? body.people.map(String).filter(Boolean) : [];
+    const payer = shared ? String(body.payer || 'Me') : 'Me';
+    const splitMethod = shared && body.splitMethod === 'custom' ? 'custom' : 'equal';
+    const shares = shared
+      ? (splitMethod === 'custom' && Array.isArray(body.shares) && body.shares.length
+          ? body.shares
+          : splitEqual(amount, ['Me', payer, ...people]))
+      : [];
+    const date = String(body.date || dateKeyLocal());
+    const currency = CURRENCIES.includes(body.currency as Currency) ? (body.currency as Currency) : 'INR';
+    const category = String(body.category || 'Other');
+
+    const { data, error } = await supabase
+      .from('app_expenses')
+      .insert({
+        owner_id: user.id,
+        title,
+        amount: roundMoney(amount),
+        currency,
+        category,
+        date,
+        note: String(body.note || ''),
+        shared,
+        people,
+        payer,
+        split_method: splitMethod,
+        shares,
+        household_id: shared && body.householdId ? Number(body.householdId) : null,
+        account_id: body.accountId ? Number(body.accountId) : null,
+        type,
+        payment_mode: String(body.paymentMode || 'UPI'),
+        upi_app: body.paymentMode === 'UPI' && body.upiApp ? String(body.upiApp) : null,
+        upi_reference: body.paymentMode === 'UPI' && body.upiReference ? String(body.upiReference) : null,
+        source: body.source === 'csv' ? 'csv' : 'manual',
+      })
+      .select('*')
+      .single();
+    if (error) throw new ApiError(error.message, 500);
+    const mapped = mapExpenseRow(data as Record<string, unknown>);
+    const limitNudge = type === 'expense' ? await checkCategoryLimitNudge(category, date, currency) : undefined;
+    return json({ ...mapped, limitNudge }, 201);
+  }
+
+  if (path === '/transactions/batch-category' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
+    const category = String(body.category || '').trim();
+    if (!ids.length || !category) throw new ApiError('Select transactions and a category.', 400);
+    const { error } = await supabase.from('app_expenses').update({ category, updated_at: new Date().toISOString() }).in('id', ids);
+    if (error) throw new ApiError(error.message, 500);
+    return json({ updated: ids.length });
+  }
+
+  if (path === '/transactions/batch-payment-mode' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
+    const paymentMode = String(body.paymentMode || 'UPI');
+    if (!ids.length) throw new ApiError('Select transactions first.', 400);
+    const { error } = await supabase.from('app_expenses').update({ payment_mode: paymentMode, updated_at: new Date().toISOString() }).in('id', ids);
+    if (error) throw new ApiError(error.message, 500);
+    return json({ updated: ids.length });
+  }
+
+  if (path === '/transactions/batch-delete' && method === 'POST') {
+    const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
+    if (!ids.length) throw new ApiError('Select transactions first.', 400);
+    const { error } = await supabase.from('app_expenses').delete().in('id', ids);
+    if (error) throw new ApiError(error.message, 500);
+    return json({ deleted: ids.length });
+  }
+
+  const toggleSplitMatch = path.match(/^\/transactions\/(\d+)\/toggle-split$/);
+  if (toggleSplitMatch && method === 'POST') {
+    const id = Number(toggleSplitMatch[1]);
+    const shared = Boolean(body.shared);
+    const { data: existing, error: fetchErr } = await supabase.from('app_expenses').select('*').eq('id', id).single();
+    if (fetchErr || !existing) throw new ApiError('Transaction not found', 404);
+    const amount = Number(existing.amount || 0);
+    const people = shared && Array.isArray(body.people) && body.people.length
+      ? body.people.map(String).filter(Boolean)
+      : (shared ? ['Roommate'] : []);
+    const shares = shared ? splitEqual(amount, ['Me', ...people]) : [];
+    const { data, error } = await supabase
+      .from('app_expenses')
+      .update({
+        shared,
+        people,
+        payer: 'Me',
+        split_method: 'equal',
+        shares,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select('*')
+      .single();
+    if (error) throw new ApiError(error.message, 500);
+    return json(mapExpenseRow(data as Record<string, unknown>));
+  }
+
+  const txIdMatch = path.match(/^\/(?:transactions|expenses)\/(\d+)$/);
+  if (txIdMatch && method === 'PUT') {
+    const id = Number(txIdMatch[1]);
+    const title = String(body.title || '').trim();
+    const amount = Number(body.amount);
+    if (!title || !Number.isFinite(amount) || amount <= 0) {
+      throw new ApiError('Please enter a description and positive amount.', 400);
+    }
+    const type = body.type === 'income' ? 'income' : 'expense';
+    const shared = type === 'expense' && Boolean(body.shared);
+    const people = shared && Array.isArray(body.people) ? body.people.map(String).filter(Boolean) : [];
+    const payer = shared ? String(body.payer || 'Me') : 'Me';
+    const splitMethod = shared && body.splitMethod === 'custom' ? 'custom' : 'equal';
+    const shares = shared
+      ? (splitMethod === 'custom' && Array.isArray(body.shares) && body.shares.length
+          ? body.shares
+          : splitEqual(amount, ['Me', payer, ...people]))
+      : [];
+    const date = String(body.date || dateKeyLocal());
+    const currency = CURRENCIES.includes(body.currency as Currency) ? (body.currency as Currency) : 'INR';
+    const category = String(body.category || 'Other');
+
+    const { data, error } = await supabase
+      .from('app_expenses')
+      .update({
+        title,
+        amount: roundMoney(amount),
+        currency,
+        category,
+        date,
+        note: String(body.note || ''),
+        shared,
+        people,
+        payer,
+        split_method: splitMethod,
+        shares,
+        household_id: shared && body.householdId ? Number(body.householdId) : null,
+        account_id: body.accountId ? Number(body.accountId) : null,
+        type,
+        payment_mode: String(body.paymentMode || 'UPI'),
+        upi_app: body.paymentMode === 'UPI' && body.upiApp ? String(body.upiApp) : null,
+        upi_reference: body.paymentMode === 'UPI' && body.upiReference ? String(body.upiReference) : null,
+        source: body.source === 'csv' ? 'csv' : 'manual',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select('*')
+      .single();
+    if (error) throw new ApiError(error.message, 500);
+    const mapped = mapExpenseRow(data as Record<string, unknown>);
+    const limitNudge = type === 'expense' ? await checkCategoryLimitNudge(category, date, currency) : undefined;
+    return json({ ...mapped, limitNudge });
+  }
+
+  if (txIdMatch && method === 'DELETE') {
+    const { error } = await supabase.from('app_expenses').delete().eq('id', Number(txIdMatch[1]));
+    if (error) throw new ApiError(error.message, 500);
+    return new Response(null, { status: 204 });
+  }
+
+  // ─── Summary ───
+  if (path === '/summary' && method === 'GET') {
+    const now = new Date();
+    const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const month = query.get('month') || currentMonth;
+    const currency = CURRENCIES.includes(query.get('currency') as Currency) ? (query.get('currency') as Currency) : 'INR';
+    const [year, monthNum] = month.split('-').map(Number);
+    const totalDays = daysInMonth(year, monthNum - 1);
+    const prevMonth = priorMonthKey(month);
+
+    const [{ data: txRows, error: txErr }, settingsMap, { data: budgetRows }] = await Promise.all([
+      supabase.from('app_expenses').select('*'),
+      getSettingsMap(),
+      supabase.from('app_budgets').select('*').eq('month', month),
+    ]);
+    if (txErr) throw new ApiError(txErr.message, 500);
+
+    const allExpenses = (txRows || []).map(r => mapExpenseRow(r as Record<string, unknown>));
+    const thisMonth = allExpenses.filter(e => e.date.startsWith(month));
+    const lastMonth = allExpenses.filter(e => e.date.startsWith(prevMonth) && e.type === 'expense');
+
+    const byCategory: Record<string, number> = {};
+    const byPaymentMode: Record<string, number> = {};
+    const dailyMap = new Map<number, number>();
+    let total = 0;
+    let income = 0;
+
+    for (const tx of thisMonth) {
+      if (tx.type === 'income') {
+        income = roundMoney(income + convertCurrency(tx.amount, tx.currency, currency));
+        continue;
+      }
+      const share = personalShareOf(tx);
+      const converted = convertCurrency(share, tx.currency, currency);
+      total = roundMoney(total + converted);
+      byCategory[tx.category] = roundMoney((byCategory[tx.category] || 0) + converted);
+      const mode = tx.paymentMode || 'UPI';
+      byPaymentMode[mode] = roundMoney((byPaymentMode[mode] || 0) + converted);
+      const dayNum = Number(tx.date.slice(8, 10)) || 1;
+      dailyMap.set(dayNum, roundMoney((dailyMap.get(dayNum) || 0) + converted));
+    }
+
+    const dailySpending = Array.from({ length: totalDays }, (_, idx) => {
+      const day = idx + 1;
+      return {
+        date: `${month}-${String(day).padStart(2, '0')}`,
+        day,
+        amount: dailyMap.get(day) || 0,
+      };
+    });
+
+    const priorMonthTotal = roundMoney(lastMonth.reduce((sum, tx) => {
+      return sum + convertCurrency(personalShareOf(tx), tx.currency, currency);
+    }, 0));
+
+    const budgetInr = Number(settingsMap.monthlyBudget ?? 0);
+    const budget = budgetInr > 0 ? convertCurrency(budgetInr, 'INR', currency) : 0;
+    const warningThreshold = Number(settingsMap.warningThreshold ?? DEFAULT_WARNING_THRESHOLD);
+    const remaining = budget > 0 ? roundMoney(budget - total) : null;
+    const isCurrentMonth = month === currentMonth;
+    const daysLeft = isCurrentMonth ? Math.max(1, totalDays - now.getDate() + 1) : (month > currentMonth ? totalDays : 0);
+    const dailyLimit = budget > 0 && daysLeft > 0 ? roundMoney(Math.max(0, budget - total) / daysLeft) : null;
+    const budgetUsedPercent = budget > 0 ? roundMoney((total / budget) * 100) : 0;
+
+    const categoryBudgetAmounts: Record<string, number> = {};
+    const warnings: Array<{ category: string | null; spent: number; budget: number; percent: number; status: 'ok' | 'warning' | 'limit' }> = [];
+
+    if (budget > 0) {
+      const status = budgetUsedPercent >= 100 ? 'limit' : budgetUsedPercent >= warningThreshold ? 'warning' : 'ok';
+      if (status !== 'ok') warnings.push({ category: null, spent: total, budget, percent: budgetUsedPercent, status });
+    }
+    for (const b of (budgetRows || []) as Array<Record<string, unknown>>) {
+      const cat = String(b.category);
+      const bAmt = convertCurrency(Number(b.amount || 0), (b.currency as Currency) || 'INR', currency);
+      categoryBudgetAmounts[cat] = bAmt;
+      const catSpent = byCategory[cat] || 0;
+      const pct = bAmt > 0 ? roundMoney((catSpent / bAmt) * 100) : 0;
+      const st = pct >= 100 ? 'limit' : pct >= warningThreshold ? 'warning' : 'ok';
+      if (st !== 'ok') warnings.push({ category: cat, spent: catSpent, budget: bAmt, percent: pct, status: st });
+    }
+
+    const topCategories = Object.entries(byCategory)
+      .map(([category, amount]) => ({ category, amount }))
+      .sort((a, b) => b.amount - a.amount)
+      .slice(0, 5);
+
+    const monthOverMonthIncreasePercent = priorMonthTotal > 0
+      ? roundMoney(((total - priorMonthTotal) / priorMonthTotal) * 100)
+      : null;
+
+    return json({
+      month,
+      currency,
+      baseCurrency: 'INR',
+      total,
+      income,
+      budget,
+      remaining,
+      daysLeft,
+      dailyLimit,
+      byCategory,
+      byPaymentMode,
+      dailySpending,
+      categoryBudgetAmounts,
+      budgetUsedPercent,
+      warningThreshold,
+      warnings,
+      topCategories,
+      priorMonthTotal,
+      monthOverMonthIncreasePercent,
+      rateNote: currency === 'INR' ? 'All totals are in INR.' : `Converted using approximate reference rates (${currency}).`,
+      rateSource: currency === 'INR' ? null : 'reference',
+      rateDate: dateKeyLocal(),
+      rateFetchedAt: Date.now(),
+    });
+  }
+
+  // ─── Goals ───
+  if (path === '/goals' && method === 'GET') {
+    const { data, error } = await supabase.from('app_goals').select('*').order('id', { ascending: true });
+    if (error) throw new ApiError(error.message, 500);
+    return json((data || []).map((g: Record<string, unknown>) => ({
+      id: Number(g.id),
+      name: String(g.name),
+      target: Number(g.target),
+      saved: Number(g.saved),
+      currency: (g.currency as Currency) || 'INR',
+    })));
+  }
+
+  if (path === '/goals' && method === 'POST') {
+    const { data, error } = await supabase.from('app_goals').insert({
+      owner_id: user.id,
+      name: String(body.name || '').trim(),
+      target: roundMoney(Number(body.target || 0)),
+      saved: roundMoney(Number(body.saved || 0)),
+      currency: CURRENCIES.includes(body.currency as Currency) ? body.currency : 'INR',
+    }).select('*').single();
+    if (error) throw new ApiError(error.message, 500);
+    return json({ ...data, id: Number(data.id), target: Number(data.target), saved: Number(data.saved) }, 201);
+  }
+
+  const goalMatch = path.match(/^\/goals\/(\d+)$/);
+  if (goalMatch && method === 'PUT') {
+    const { data, error } = await supabase.from('app_goals').update({
+      name: String(body.name || '').trim(),
+      target: roundMoney(Number(body.target || 0)),
+      saved: roundMoney(Number(body.saved || 0)),
+      currency: CURRENCIES.includes(body.currency as Currency) ? body.currency : 'INR',
+    }).eq('id', Number(goalMatch[1])).select('*').single();
+    if (error) throw new ApiError(error.message, 500);
+    return json({ ...data, id: Number(data.id), target: Number(data.target), saved: Number(data.saved) });
+  }
+
+  if (goalMatch && method === 'DELETE') {
+    const { error } = await supabase.from('app_goals').delete().eq('id', Number(goalMatch[1]));
+    if (error) throw new ApiError(error.message, 500);
+    return new Response(null, { status: 204 });
+  }
+
+  // ─── Category Budgets ───
+  if (path === '/budgets' && method === 'GET') {
+    const month = query.get('month') || '';
+    let req = supabase.from('app_budgets').select('*').order('category', { ascending: true });
+    if (month) req = req.eq('month', month);
+    const { data, error } = await req;
+    if (error) throw new ApiError(error.message, 500);
+    return json((data || []).map((b: Record<string, unknown>) => ({
+      id: Number(b.id),
+      month: String(b.month),
+      category: String(b.category),
+      amount: Number(b.amount),
+      currency: (b.currency as Currency) || 'INR',
+    })));
+  }
+
+  if (path === '/budgets' && method === 'POST') {
+    const { data, error } = await supabase.from('app_budgets').upsert({
+      owner_id: user.id,
+      month: String(body.month),
+      category: String(body.category),
+      amount: roundMoney(Number(body.amount || 0)),
+      currency: 'INR',
+    }, { onConflict: 'owner_id,month,category' }).select('*').single();
+    if (error) throw new ApiError(error.message, 500);
+    return json({ ...data, id: Number(data.id), amount: Number(data.amount) });
+  }
+
+  const budgetMatch = path.match(/^\/budgets\/(\d+)$/);
+  if (budgetMatch && method === 'DELETE') {
+    const { error } = await supabase.from('app_budgets').delete().eq('id', Number(budgetMatch[1]));
+    if (error) throw new ApiError(error.message, 500);
+    return new Response(null, { status: 204 });
+  }
+
+  // ─── Category Limits ───
+  if (path === '/limits' && method === 'GET') {
+    const now = new Date();
+    const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const [{ data: limits, error }, { data: txs }] = await Promise.all([
+      supabase.from('app_category_limits').select('*').order('id', { ascending: true }),
+      supabase.from('app_expenses').select('category,amount,currency,type,shared,shares,people,date').eq('type', 'expense').gte('date', `${month}-01`).lte('date', `${month}-31`),
+    ]);
+    if (error) throw new ApiError(error.message, 500);
+    const expensesThisMonth = (txs || []) as Array<Record<string, unknown>>;
+    return json((limits || []).map((lim: Record<string, unknown>) => {
+      const cat = String(lim.category);
+      const cur = (lim.currency as Currency) || 'INR';
+      const matching = expensesThisMonth.filter(e => String(e.category) === cat);
+      const spent = roundMoney(matching.reduce((s, e) => {
+        const share = personalShareOf({
+          shared: Boolean(e.shared),
+          amount: Number(e.amount || 0),
+          shares: Array.isArray(e.shares) ? e.shares : [],
+          people: Array.isArray(e.people) ? e.people : [],
+        });
+        return s + convertCurrency(share, (e.currency as Currency) || 'INR', cur);
+      }, 0));
+      const amountLimit = Number(lim.amount_limit || 0);
+      const freqLimit = lim.frequency_limit === null || lim.frequency_limit === undefined ? null : Number(lim.frequency_limit);
+      return {
+        id: Number(lim.id),
+        category: cat,
+        amountLimit,
+        frequencyLimit: freqLimit,
+        currency: cur,
+        currentSpent: spent,
+        currentCount: matching.length,
+        percentSpent: amountLimit > 0 ? roundMoney((spent / amountLimit) * 100) : 0,
+        status: amountLimit > 0 && spent >= amountLimit ? 'limit' : (amountLimit > 0 && spent / amountLimit >= 0.8 ? 'warning' : 'ok'),
+      };
+    }));
+  }
+
+  if (path === '/limits' && method === 'POST') {
+    const { data, error } = await supabase.from('app_category_limits').upsert({
+      owner_id: user.id,
+      category: String(body.category),
+      amount_limit: roundMoney(Number(body.amountLimit || 0)),
+      frequency_limit: body.frequencyLimit ? Number(body.frequencyLimit) : null,
+      currency: CURRENCIES.includes(body.currency as Currency) ? body.currency : 'INR',
+    }, { onConflict: 'owner_id,category' }).select('*').single();
+    if (error) throw new ApiError(error.message, 500);
+    return json(data, 201);
+  }
+
+  const limitMatch = path.match(/^\/limits\/(\d+)$/);
+  if (limitMatch && method === 'DELETE') {
+    const { error } = await supabase.from('app_category_limits').delete().eq('id', Number(limitMatch[1]));
+    if (error) throw new ApiError(error.message, 500);
+    return new Response(null, { status: 204 });
+  }
+
+  // ─── Quick Presets ───
+  if (path === '/presets' && method === 'GET') {
+    let { data, error } = await supabase.from('app_quick_presets').select('*').order('display_order', { ascending: true }).order('id', { ascending: true });
+    if (error) throw new ApiError(error.message, 500);
+    if (!data || !data.length) {
+      const settings = await getSettingsMap();
+      const defaults = defaultPresetsForVibe(settings.vibe || 'College Student').map(p => ({
+        ...p,
+        owner_id: user.id,
+        currency: 'INR',
+      }));
+      const seeded = await supabase.from('app_quick_presets').insert(defaults).select('*');
+      if (!seeded.error && seeded.data) data = seeded.data;
+    }
+    return json((data || []).map((p: Record<string, unknown>) => ({
+      id: Number(p.id),
+      title: String(p.title),
+      amount: Number(p.amount),
+      category: String(p.category),
+      currency: (p.currency as Currency) || 'INR',
+      paymentMode: (p.payment_mode as PaymentMode) || 'UPI',
+      displayOrder: Number(p.display_order || 0),
+    })));
+  }
+
+  if (path === '/presets' && method === 'POST') {
+    const { data, error } = await supabase.from('app_quick_presets').insert({
+      owner_id: user.id,
+      title: String(body.title || '').trim(),
+      amount: roundMoney(Number(body.amount || 0)),
+      category: String(body.category || 'Other'),
+      currency: CURRENCIES.includes(body.currency as Currency) ? body.currency : 'INR',
+      payment_mode: String(body.paymentMode || 'UPI'),
+      display_order: 99,
+    }).select('*').single();
+    if (error) throw new ApiError(error.message, 500);
+    return json(data, 201);
+  }
+
+  // ─── Accounts & Transfers ───
+  if (path === '/accounts' && method === 'GET') {
+    const [{ data: accs, error }, { data: txs }, { data: trfs }] = await Promise.all([
+      supabase.from('app_accounts').select('*').order('id', { ascending: true }),
+      supabase.from('app_expenses').select('account_id,amount,currency,type,date'),
+      supabase.from('app_transfers').select('from_account_id,to_account_id,amount,date'),
+    ]);
+    if (error) throw new ApiError(error.message, 500);
+    return json((accs || []).map((a: Record<string, unknown>) => {
+      const id = Number(a.id);
+      const openingDate = String(a.opening_date || '').slice(0, 10);
+      let balance = Number(a.opening_balance || 0);
+      for (const tx of (txs || []) as Array<Record<string, unknown>>) {
+        if (Number(tx.account_id) !== id) continue;
+        if (openingDate && String(tx.date || '').slice(0, 10) < openingDate) continue;
+        balance += tx.type === 'income' ? Number(tx.amount || 0) : -Number(tx.amount || 0);
+      }
+      for (const tr of (trfs || []) as Array<Record<string, unknown>>) {
+        if (openingDate && String(tr.date || '').slice(0, 10) < openingDate) continue;
+        if (Number(tr.from_account_id) === id) balance -= Number(tr.amount || 0);
+        if (Number(tr.to_account_id) === id) balance += Number(tr.amount || 0);
+      }
+      return {
+        id,
+        name: String(a.name),
+        currency: (a.currency as Currency) || 'INR',
+        openingBalance: Number(a.opening_balance || 0),
+        openingDate,
+        currentBalance: roundMoney(balance),
+      };
+    }));
+  }
+
+  if (path === '/accounts' && method === 'POST') {
+    const { data, error } = await supabase.from('app_accounts').insert({
+      owner_id: user.id,
+      name: String(body.name || '').trim(),
+      currency: CURRENCIES.includes(body.currency as Currency) ? body.currency : 'INR',
+      opening_balance: roundMoney(Number(body.openingBalance || 0)),
+      opening_date: String(body.openingDate || dateKeyLocal()),
+    }).select('*').single();
+    if (error) throw new ApiError(error.message, error.code === '23505' ? 409 : 500);
+    return json({
+      id: Number(data.id),
+      name: String(data.name),
+      currency: data.currency,
+      openingBalance: Number(data.opening_balance),
+      openingDate: String(data.opening_date).slice(0, 10),
+      currentBalance: Number(data.opening_balance),
+    }, 201);
+  }
+
+  if (path === '/transfers' && method === 'GET') {
+    const [{ data: trfs, error }, { data: accs }] = await Promise.all([
+      supabase.from('app_transfers').select('*').order('date', { ascending: false }).order('id', { ascending: false }),
+      supabase.from('app_accounts').select('id,name,currency'),
+    ]);
+    if (error) throw new ApiError(error.message, 500);
+    const accMap = new Map<number, { name: string; currency: Currency }>(
+      (accs || []).map((a: Record<string, unknown>) => [Number(a.id), { name: String(a.name), currency: (a.currency as Currency) || 'INR' }]),
+    );
+    return json((trfs || []).map((t: Record<string, unknown>) => {
+      const fromAcc = accMap.get(Number(t.from_account_id));
+      const toAcc = accMap.get(Number(t.to_account_id));
+      return {
+        id: Number(t.id),
+        from_account_id: Number(t.from_account_id),
+        to_account_id: Number(t.to_account_id),
+        amount: Number(t.amount),
+        date: String(t.date).slice(0, 10),
+        note: String(t.note || ''),
+        currency: fromAcc?.currency || 'INR',
+        fromAccountName: fromAcc?.name || 'Account',
+        toAccountName: toAcc?.name || 'Account',
+      };
+    }));
+  }
+
+  if (path === '/transfers' && method === 'POST') {
+    const fromId = Number(body.fromAccountId);
+    const toId = Number(body.toAccountId);
+    if (!fromId || !toId || fromId === toId) throw new ApiError('Pick two different accounts.', 400);
+    const { data, error } = await supabase.from('app_transfers').insert({
+      owner_id: user.id,
+      from_account_id: fromId,
+      to_account_id: toId,
+      amount: roundMoney(Number(body.amount || 0)),
+      date: String(body.date || dateKeyLocal()),
+      note: String(body.note || ''),
+    }).select('*').single();
+    if (error) throw new ApiError(error.message, 500);
+    return json(data, 201);
+  }
+
+  const transferMatch = path.match(/^\/transfers\/(\d+)$/);
+  if (transferMatch && method === 'DELETE') {
+    const { error } = await supabase.from('app_transfers').delete().eq('id', Number(transferMatch[1]));
+    if (error) throw new ApiError(error.message, 500);
+    return new Response(null, { status: 204 });
+  }
+
+  // ─── Households & Settlements ───
+  if (path === '/households' && method === 'GET') {
+    const { data, error } = await supabase.from('app_households').select('*').order('id', { ascending: true });
+    if (error) throw new ApiError(error.message, 500);
+    return json((data || []).map((h: Record<string, unknown>) => ({
+      id: Number(h.id),
+      name: String(h.name),
+      members: Array.isArray(h.members) ? h.members : [],
+      my_role: 'owner' as const,
+    })));
+  }
+
+  if (path === '/households' && method === 'POST') {
+    const members = Array.isArray(body.members) ? body.members.map(String).filter(Boolean) : [];
+    const { data, error } = await supabase.from('app_households').insert({
+      owner_id: user.id,
+      name: String(body.name || '').trim(),
+      members,
+    }).select('*').single();
+    if (error) throw new ApiError(error.message, 500);
+    return json({ id: Number(data.id), name: String(data.name), members, my_role: 'owner' }, 201);
+  }
+
+  if (path.match(/^\/households\/\d+\/invitations$/) || path === '/households/invitations/accept') {
+    throw new ApiError('Multi-user email invitations require the self-hosted Express server. You can still track & split bills with all roommates right here!', 501);
+  }
+
+  if (path === '/settlements' && method === 'GET') {
+    const month = query.get('month') || '';
+    const [{ data: txRows, error }, { data: hRows }, { data: sRecords }, settingsMap] = await Promise.all([
+      supabase.from('app_expenses').select('*').eq('shared', true),
+      supabase.from('app_households').select('id,name'),
+      supabase.from('app_settlement_records').select('*'),
+      getSettingsMap(),
+    ]);
+    if (error) throw new ApiError(error.message, 500);
+
+    const householdMap = new Map<number, string>((hRows || []).map((h: Record<string, unknown>) => [Number(h.id), String(h.name)]));
+    const filtered = (txRows || [])
+      .map(r => mapExpenseRow(r as Record<string, unknown>))
+      .filter(e => !month || e.date.startsWith(month));
+
+    // Group by (householdId, currency) and net balances
+    const groups = new Map<string, { householdId: number | null; currency: Currency; net: Map<string, number> }>();
+    for (const tx of filtered) {
+      const key = `${tx.householdId ?? 'none'}|${tx.currency}`;
+      if (!groups.has(key)) groups.set(key, { householdId: tx.householdId, currency: tx.currency, net: new Map() });
+      const g = groups.get(key)!;
+      const shares = tx.shares?.length ? tx.shares : splitEqual(tx.amount, ['Me', tx.payer || 'Me', ...tx.people]);
+      for (const s of shares) {
+        g.net.set(s.name, roundMoney((g.net.get(s.name) || 0) - Number(s.amount)));
+      }
+      g.net.set(tx.payer || 'Me', roundMoney((g.net.get(tx.payer || 'Me') || 0) + tx.amount));
+    }
+
+    const settlements: Array<{ from: string; to: string; amount: number; currency: Currency; householdId: number | null; householdName: string | null }> = [];
+    for (const g of groups.values()) {
+      const debtors: Array<{ name: string; amount: number }> = [];
+      const creditors: Array<{ name: string; amount: number }> = [];
+      for (const [name, balance] of g.net.entries()) {
+        if (balance < -0.01) debtors.push({ name, amount: -balance });
+        else if (balance > 0.01) creditors.push({ name, amount: balance });
+      }
+      let i = 0;
+      let j = 0;
+      while (i < debtors.length && j < creditors.length) {
+        const pay = roundMoney(Math.min(debtors[i].amount, creditors[j].amount));
+        if (pay > 0.01) {
+          settlements.push({
+            from: debtors[i].name,
+            to: creditors[j].name,
+            amount: pay,
+            currency: g.currency,
+            householdId: g.householdId,
+            householdName: g.householdId ? householdMap.get(g.householdId) || null : null,
+          });
+        }
+        debtors[i].amount = roundMoney(debtors[i].amount - pay);
+        creditors[j].amount = roundMoney(creditors[j].amount - pay);
+        if (debtors[i].amount <= 0.01) i++;
+        if (creditors[j].amount <= 0.01) j++;
+      }
+    }
+
+    const details: Record<string, { upiId: string | null; settled: boolean; settledAt: string | null; upiReference: string | null }> = {};
+    for (const rec of (sRecords || []) as Array<Record<string, unknown>>) {
+      const k = `${rec.from_name}->${rec.to_name}:${rec.currency}:${rec.household_id ?? 'none'}`;
+      details[k] = {
+        upiId: settingsMap.upiId || null,
+        settled: Boolean(rec.settled),
+        settledAt: rec.settled_at ? String(rec.settled_at) : null,
+        upiReference: rec.upi_reference ? String(rec.upi_reference) : null,
+      };
+    }
+
+    return json({ settlements, details, myUpiId: settingsMap.upiId || null });
+  }
+
+  if (path === '/settlements/settle' && method === 'POST') {
+    const { error } = await supabase.from('app_settlement_records').insert({
+      owner_id: user.id,
+      household_id: body.householdId ? Number(body.householdId) : null,
+      from_name: String(body.from || ''),
+      to_name: String(body.to || ''),
+      amount: roundMoney(Number(body.amount || 0)),
+      currency: CURRENCIES.includes(body.currency as Currency) ? body.currency : 'INR',
+      settled: body.settled !== false,
+      upi_reference: body.upiReference ? String(body.upiReference) : null,
+      note: String(body.note || ''),
+      settled_at: new Date().toISOString(),
+    });
+    if (error) throw new ApiError(error.message, 500);
+    return json({ ok: true });
+  }
+
+  // ─── CSV Export ───
+  if (path === '/export.csv' && method === 'GET') {
+    const { data, error } = await supabase.from('app_expenses').select('*').order('date', { ascending: false }).order('id', { ascending: false });
+    if (error) throw new ApiError(error.message, 500);
+    const from = query.get('from') || '';
+    const to = query.get('to') || '';
+    const category = query.get('category') || '';
+    const currency = query.get('currency') || '';
+    const type = query.get('type') || '';
+    const paymentMode = query.get('paymentMode') || '';
+
+    const rows = (data || [])
+      .map(r => mapExpenseRow(r as Record<string, unknown>))
+      .filter(e =>
+        (!from || e.date >= from) &&
+        (!to || e.date <= to) &&
+        (!category || e.category === category) &&
+        (!currency || e.currency === currency) &&
+        (!type || e.type === type) &&
+        (!paymentMode || e.paymentMode === paymentMode),
+      );
+
+    const header = ['id', 'description', 'amount', 'currency', 'type', 'category', 'payment_mode', 'upi_app', 'upi_reference', 'date', 'notes', 'shared', 'payer', 'split_method', 'shares', 'source'];
+    const csv = [
+      header.join(','),
+      ...rows.map(r => [
+        r.id, r.title, r.amount, r.currency, r.type, r.category, r.paymentMode, r.upiApp || '', r.upiReference || '', r.date, r.note, r.shared, r.payer, r.splitMethod, JSON.stringify(r.shares), r.source,
+      ].map(csvCell).join(',')),
+    ].join('\r\n');
+    return new Response(csv, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="bachelorbudget-expenses.csv"',
+      },
+    });
+  }
+
+  // ─── CSV Import ───
+  if (path === '/imports/csv/preview' && method === 'POST') {
+    const rawCsv = String(body.csv || '').trim();
+    if (!rawCsv) throw new ApiError('CSV file is empty.', 400);
+    const lines = rawCsv.split(/\r?\n/).filter(l => l.trim().length > 0);
+    if (lines.length < 2) throw new ApiError('CSV needs a header row and at least one transaction row.', 400);
+    const headers = parseCsvLine(lines[0]).map(h => h.toLowerCase());
+    const idx = (...names: string[]) => headers.findIndex(h => names.includes(h));
+    const dateIdx = idx('date');
+    const titleIdx = idx('description', 'title', 'name', 'merchant');
+    const amountIdx = idx('amount', 'value');
+    const catIdx = idx('category');
+    const curIdx = idx('currency');
+    const typeIdx = idx('type');
+    const noteIdx = idx('notes', 'note');
+
+    const rows: Array<{ title: string; amount: number; currency: Currency; category: string; date: string; note: string; type: 'expense' | 'income'; importKey: string }> = [];
+    const errors: Array<{ line: number; message: string }> = [];
+
+    for (let i = 1; i < lines.length; i++) {
+      const cols = parseCsvLine(lines[i]);
+      const date = (dateIdx >= 0 ? cols[dateIdx] : '').slice(0, 10);
+      const title = (titleIdx >= 0 ? cols[titleIdx] : cols[0] || '').trim();
+      const rawAmt = Number((amountIdx >= 0 ? cols[amountIdx] : '').replace(/[^0-9.-]/g, ''));
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !title || !Number.isFinite(rawAmt) || rawAmt === 0) {
+        errors.push({ line: i + 1, message: 'Skipped row with invalid date, description, or amount.' });
+        continue;
+      }
+      const curRaw = (curIdx >= 0 ? cols[curIdx] : 'INR').toUpperCase();
+      const currency = CURRENCIES.includes(curRaw as Currency) ? (curRaw as Currency) : 'INR';
+      const typeRaw = (typeIdx >= 0 ? cols[typeIdx] : '').toLowerCase();
+      const type: 'expense' | 'income' = typeRaw === 'income' ? 'income' : 'expense';
+      const amount = roundMoney(Math.abs(rawAmt));
+      const row = {
+        date,
+        title: title.slice(0, 100),
+        amount,
+        currency,
+        category: (catIdx >= 0 && cols[catIdx] ? cols[catIdx] : (type === 'income' ? 'Other income' : 'Other')).slice(0, 40),
+        note: (noteIdx >= 0 ? cols[noteIdx] || '' : '').slice(0, 300),
+        type,
+      };
+      rows.push({ ...row, importKey: makeCsvKey(row) });
+    }
+    if (!rows.length) throw new ApiError('No valid transaction rows found in CSV.', 400);
+    const batchToken = `sb-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    pendingCsvImports.set(batchToken, rows);
+    return json({
+      batchToken,
+      expiresAt: Date.now() + 20 * 60 * 1000,
+      validCount: rows.length,
+      errors,
+      rows: rows.map(({ importKey: _k, ...rest }) => rest),
+    });
+  }
+
+  if (path === '/imports/csv/confirm' && method === 'POST') {
+    const token = String(body.batchToken || '');
+    const rows = pendingCsvImports.get(token);
+    if (!rows) throw new ApiError('Import preview expired. Please upload the CSV again.', 404);
+    let imported = 0;
+    let duplicates = 0;
+    for (const r of rows) {
+      const { error } = await supabase.from('app_expenses').insert({
+        owner_id: user.id,
+        title: r.title,
+        amount: r.amount,
+        currency: r.currency,
+        category: r.category,
+        date: r.date,
+        note: r.note,
+        type: r.type,
+        payment_mode: 'UPI',
+        shared: false,
+        people: [],
+        shares: [],
+        payer: 'Me',
+        split_method: 'equal',
+        source: 'csv',
+        import_key: r.importKey,
+      });
+      if (!error) imported++;
+      else if (error.code === '23505') duplicates++;
+      else throw new ApiError(error.message, 500);
+    }
+    pendingCsvImports.delete(token);
+    return json({ imported, duplicates });
+  }
+
+  // ─── Supabase Status & Sync ───
+  if (path === '/supabase/status' && method === 'GET') {
+    return json(await checkClientSupabaseHealth());
+  }
+
+  if (path === '/supabase/sync' && method === 'POST') {
+    const { count } = await supabase.from('app_expenses').select('id', { count: 'exact', head: true });
+    const total = Number(count || 0);
+    return json({ total, synced: total, failed: 0, url: supabaseUrl, projectId: supabaseProjectId });
+  }
+
+  // ─── Telegram Status ───
+  if (path === '/telegram/status' && method === 'GET') {
+    return json({ connected: false });
+  }
+  if (path === '/telegram/code' || path === '/telegram/unlink') {
+    throw new ApiError('Telegram bot webhook requires the self-hosted Express backend.', 501);
+  }
+
+  throw new ApiError(`Endpoint not found: ${method} ${path}`, 404);
+}

@@ -7,6 +7,7 @@ import {
   Trash2, TrendingUp, Users, Wallet, X,
 } from 'lucide-react';
 import { parseNaturalSpend, type ParsedExpense } from './parser.js';
+import { shouldUseSupabaseBackend, supabaseApiResponse } from './supabaseApi';
 import {
   ResponsiveContainer,
   PieChart as RechartsPieChart,
@@ -56,7 +57,7 @@ type Expense = {
 
 type Goal = { id: number; name: string; target: number; saved: number; currency: Currency };
 type Household = { id: number; name: string; members: string[]; my_role?: 'owner' | 'member' };
-type User = { id: number; email: string };
+type User = { id: number | string; email: string };
 type Account = { id: number; name: string; currency: Currency; openingBalance: number; openingDate: string; currentBalance: number };
 type Transfer = { id: number; from_account_id: number; to_account_id: number; amount: number; date: string; note: string; currency: Currency; fromAccountName: string; toAccountName: string };
 type CategoryBudget = { id: number; month: string; category: string; amount: number; currency: Currency };
@@ -263,6 +264,9 @@ class ApiError extends Error {
 }
 
 async function apiResponse(path: string, init?: RequestInit): Promise<Response> {
+  if (shouldUseSupabaseBackend()) {
+    return supabaseApiResponse(path, init, ApiError);
+  }
   let response: Response;
   try {
     response = await fetch(`${API}${path}`, {
@@ -751,9 +755,9 @@ function App() {
     }
   }, [authReady, refresh, user, loadLimits, loadPresets, loadTelegramStatus]);
 
-  // Real-time Server-Sent Events (SSE) listener
+  // Real-time Server-Sent Events (SSE) listener (local Express mode only)
   useEffect(() => {
-    if (!user) return;
+    if (!user || shouldUseSupabaseBackend()) return;
     let eventSource: EventSource | null = null;
     try {
       eventSource = new EventSource(`${API}/events`, { withCredentials: true });
@@ -2391,7 +2395,11 @@ function AuthScreen({
           </>
         )}
 
-        <p className="auth-footnote">Private local account &bull; Sessions last 7 days.</p>
+        <p className="auth-footnote">
+          {shouldUseSupabaseBackend()
+            ? 'Secured by Supabase Cloud Auth • Syncs across all devices.'
+            : 'Private local account • Sessions last 7 days.'}
+        </p>
       </div>
     </main>
   );
