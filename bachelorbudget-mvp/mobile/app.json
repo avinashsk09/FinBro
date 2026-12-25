@@ -1,0 +1,37 @@
+{
+  "expo": {
+    "name": "FinBro",
+    "slug": "finbro",
+    "version": "2.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#070a08",
+    "plugins": [
+      "./plugins/withShareIntent"
+    ],
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.finbro.app",
+      "versionCode": 9,
+      "adaptiveIcon": {
+        "backgroundColor": "#070a08",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": true
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "5369ea88-aac7-4c72-995d-079b88174741"
+      }
+    },
+    "owner": "avinash00"
+  }
+}
