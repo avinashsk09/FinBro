@@ -142,6 +142,7 @@ function defaultPresetsForVibe(vibe: string) {
 
 // Temporary in-memory store for CSV preview batches in browser mode
 const pendingCsvImports = new Map<string, Array<{
+  line: number;
   title: string;
   amount: number;
   currency: Currency;
@@ -244,16 +245,30 @@ export async function supabaseApiResponse(
   if (path === '/auth/register' && method === 'POST') {
     const email = String(body.email || '').trim().toLowerCase();
     const password = String(body.password || '');
-    if (!email || password.length < 8) {
-      throw new ApiError('Enter a valid email and a password of at least 8 characters.', 400);
+    if (!email || password.length < 6) {
+      throw new ApiError('Enter a valid email and a password of at least 6 characters.', 400);
     }
     const { data, error } = await supabase.auth.signUp({ email, password });
     if (error) {
+      const msg = error.message.toLowerCase();
+      if (msg.includes('rate limit')) {
+        const retry = await supabase.auth.signInWithPassword({ email, password });
+        if (!retry.error && retry.data.user) {
+          return json({ user: { id: retry.data.user.id, email: retry.data.user.email || email } });
+        }
+        throw new ApiError(
+          'Too many signup emails right now. Turn off "Confirm email" in Supabase Auth settings, or switch to Sign in if you already created this account.',
+          429,
+        );
+      }
+      if (msg.includes('already registered') || msg.includes('already exists')) {
+        throw new ApiError('This email already has an account. Switch to Sign in!', 409);
+      }
       throw new ApiError(error.message, error.status || 400);
     }
     if (!data.session || !data.user) {
       throw new ApiError(
-        'Account created! Please check your email inbox to confirm your address, then switch to Sign in.',
+        'Account created! Confirm your email (or turn off "Confirm email" in Supabase), then switch to Sign in.',
         409,
       );
     }
@@ -1092,34 +1107,74 @@ export async function supabaseApiResponse(
     if (!rawCsv) throw new ApiError('CSV file is empty.', 400);
     const lines = rawCsv.split(/\r?\n/).filter(l => l.trim().length > 0);
     if (lines.length < 2) throw new ApiError('CSV needs a header row and at least one transaction row.', 400);
-    const headers = parseCsvLine(lines[0]).map(h => h.toLowerCase());
-    const idx = (...names: string[]) => headers.findIndex(h => names.includes(h));
-    const dateIdx = idx('date');
-    const titleIdx = idx('description', 'title', 'name', 'merchant');
-    const amountIdx = idx('amount', 'value');
+    const headers = parseCsvLine(lines[0]).map(h => h.toLowerCase().trim());
+    const idx = (...names: string[]) => headers.findIndex(h => names.some(n => h === n || h.includes(n)));
+    const dateIdx = idx('date', 'txn date', 'value date');
+    const titleIdx = idx('description', 'narration', 'title', 'particulars', 'name', 'merchant', 'details');
+    const amountIdx = idx('amount', 'value', 'txn amount');
+    const debitIdx = idx('debit', 'withdrawal', 'dr');
+    const creditIdx = idx('credit', 'deposit', 'cr');
     const catIdx = idx('category');
     const curIdx = idx('currency');
     const typeIdx = idx('type');
-    const noteIdx = idx('notes', 'note');
+    const noteIdx = idx('notes', 'note', 'remarks');
 
-    const rows: Array<{ title: string; amount: number; currency: Currency; category: string; date: string; note: string; type: 'expense' | 'income'; importKey: string }> = [];
-    const errors: Array<{ line: number; message: string }> = [];
+    const rows: Array<{ line: number; title: string; amount: number; currency: Currency; category: string; date: string; note: string; type: 'expense' | 'income'; importKey: string }> = [];
+    const errors: Array<{ line: number; error: string }> = [];
 
     for (let i = 1; i < lines.length; i++) {
+      const lineNum = i + 1;
       const cols = parseCsvLine(lines[i]);
-      const date = (dateIdx >= 0 ? cols[dateIdx] : '').slice(0, 10);
+      const rawDate = (dateIdx >= 0 ? cols[dateIdx] : '').trim().slice(0, 10);
+      let date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '';
+      if (!date) {
+        const dmy = rawDate.match(/^(\d{2})[-/](\d{2})[-/](\d{2,4})$/);
+        if (dmy) {
+          const d = Number(dmy[1]);
+          const m = Number(dmy[2]);
+          const y = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+          if (m >= 1 && m <= 12 && d >= 1 && d <= 31 && y >= 2015 && y <= 2035) {
+            date = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+          }
+        }
+      }
       const title = (titleIdx >= 0 ? cols[titleIdx] : cols[0] || '').trim();
-      const rawAmt = Number((amountIdx >= 0 ? cols[amountIdx] : '').replace(/[^0-9.-]/g, ''));
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !title || !Number.isFinite(rawAmt) || rawAmt === 0) {
-        errors.push({ line: i + 1, message: 'Skipped row with invalid date, description, or amount.' });
+      let rawAmt = 0;
+      let type: 'expense' | 'income' = 'expense';
+
+      if (debitIdx >= 0 || creditIdx >= 0) {
+        const deb = debitIdx >= 0 ? Number((cols[debitIdx] || '').replace(/[^0-9.-]/g, '')) : 0;
+        const cred = creditIdx >= 0 ? Number((cols[creditIdx] || '').replace(/[^0-9.-]/g, '')) : 0;
+        if (deb > 0) { rawAmt = deb; type = 'expense'; }
+        else if (cred > 0) { rawAmt = cred; type = 'income'; }
+      }
+      if (rawAmt === 0 && amountIdx >= 0) {
+        const parsedAmt = Number((cols[amountIdx] || '').replace(/[^0-9.-]/g, ''));
+        if (Number.isFinite(parsedAmt) && parsedAmt !== 0) {
+          rawAmt = Math.abs(parsedAmt);
+          const typeRaw = (typeIdx >= 0 ? cols[typeIdx] || '' : '').toLowerCase();
+          type = typeRaw === 'income' || typeRaw === 'credit' || typeRaw === 'cr' ? 'income' : 'expense';
+        }
+      }
+
+      if (!date) {
+        errors.push({ line: lineNum, error: 'Missing or invalid date (use YYYY-MM-DD or DD/MM/YYYY).' });
         continue;
       }
+      if (!title) {
+        errors.push({ line: lineNum, error: 'Missing description/narration.' });
+        continue;
+      }
+      if (!Number.isFinite(rawAmt) || rawAmt <= 0) {
+        errors.push({ line: lineNum, error: 'Missing or zero amount.' });
+        continue;
+      }
+
       const curRaw = (curIdx >= 0 ? cols[curIdx] : 'INR').toUpperCase();
       const currency = CURRENCIES.includes(curRaw as Currency) ? (curRaw as Currency) : 'INR';
-      const typeRaw = (typeIdx >= 0 ? cols[typeIdx] : '').toLowerCase();
-      const type: 'expense' | 'income' = typeRaw === 'income' ? 'income' : 'expense';
       const amount = roundMoney(Math.abs(rawAmt));
       const row = {
+        line: lineNum,
         date,
         title: title.slice(0, 100),
         amount,
@@ -1186,12 +1241,40 @@ export async function supabaseApiResponse(
     return json({ total, synced: total, failed: 0, url: supabaseUrl, projectId: supabaseProjectId });
   }
 
-  // ─── Telegram Status ───
+  // ─── Telegram Bot Cloud Sync (via Supabase Edge Function) ───
   if (path === '/telegram/status' && method === 'GET') {
-    return json({ connected: false });
+    const { data } = await supabase
+      .from('app_telegram_links')
+      .select('telegram_username')
+      .maybeSingle();
+    if (!data) return json({ connected: false });
+    return json({
+      connected: true,
+      telegramUsername: data.telegram_username || 'Linked',
+    });
   }
-  if (path === '/telegram/code' || path === '/telegram/unlink') {
-    throw new ApiError('Telegram bot webhook requires the self-hosted Express backend.', 501);
+
+  if (path === '/telegram/code' && method === 'POST') {
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const expiresAt = Date.now() + 10 * 60 * 1000;
+    await supabase.from('app_telegram_codes').delete().eq('owner_id', user.id);
+    const { error } = await supabase.from('app_telegram_codes').insert({
+      code,
+      owner_id: user.id,
+      expires_at: new Date(expiresAt).toISOString(),
+    });
+    if (error) throw new ApiError(error.message, 500);
+    return json({
+      code,
+      expiresAt,
+      botUsername: 'FinBroBot',
+    });
+  }
+
+  if (path === '/telegram/unlink' && method === 'POST') {
+    const { error } = await supabase.from('app_telegram_links').delete().eq('owner_id', user.id);
+    if (error) throw new ApiError(error.message, 500);
+    return json({ ok: true });
   }
 
   throw new ApiError(`Endpoint not found: ${method} ${path}`, 404);
