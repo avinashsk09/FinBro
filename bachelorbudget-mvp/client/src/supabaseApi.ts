@@ -257,9 +257,13 @@ function parseCsvAmount(raw: string): { amount: number; hint?: 'expense' | 'inco
   const lower = text.toLowerCase();
   const isCr = /\bcr\b|\(cr\)|\bcredit\b/.test(lower);
   const isDr = /\bdr\b|\(dr\)|\bdebit\b/.test(lower);
-  const cleaned = text.replace(/[^0-9.-]/g, '');
-  if (!cleaned || cleaned === '-' || cleaned === '.') return { amount: 0 };
-  const num = Number(cleaned);
+  const stripped = text
+    .replace(/\b(?:rs|inr|usd|eur|gbp|aed|cad|aud|amt|dr|cr)\.?\s*/gi, ' ')
+    .replace(/[₹$€£,]/g, '')
+    .replace(/\(([\d.]+)\)/g, '-$1');
+  const match = stripped.match(/-?\d+(?:\.\d+)?/);
+  if (!match) return { amount: 0 };
+  const num = Number(match[0]);
   if (!Number.isFinite(num) || num === 0) return { amount: 0 };
   if (isCr) return { amount: Math.abs(num), hint: 'income' };
   if (isDr) return { amount: Math.abs(num), hint: 'expense' };
@@ -1220,10 +1224,11 @@ export async function supabaseApiResponse(
     const idx = (...names: string[]) => headers.findIndex(h => names.some(n => h === n || h.includes(n)));
     const dateIdx = idx('transaction date', 'txn date', 'value date', 'posting date', 'value dt', 'txn dt', 'date');
     const titleIdx = idx('description', 'narration', 'particulars', 'merchant', 'payee', 'transaction details', 'details', 'title', 'remark', 'name');
-    const amountIdx = idx('txn amount', 'transaction amount', 'amount', 'value');
-    const debitIdx = idx('withdrawal', 'debit', 'dr amt', 'dr amount');
-    const creditIdx = idx('deposit', 'credit', 'cr amt', 'cr amount');
-    const drCrIdx = headers.findIndex(h => /^(dr\/?cr|cr\/?dr|debit\/?credit|type|txn type|transaction type)$/.test(h));
+    const amountIdx = idx('txn amount', 'transaction amount', 'amount', 'amt', 'value', 'price', 'paid', 'spend', 'total');
+    const isDrCrCol = (h: string) => /^(dr\/?cr|cr\/?dr|debit\/?credit|type|txn type|transaction type)$/.test(h);
+    const debitIdx = headers.findIndex(h => !isDrCrCol(h) && /withdrawal|debit|\bdr\b|dr amt|dr amount|outflow|spent/.test(h));
+    const creditIdx = headers.findIndex(h => !isDrCrCol(h) && /deposit|credit|\bcr\b|cr amt|cr amount|inflow|received/.test(h));
+    const drCrIdx = headers.findIndex(isDrCrCol);
     const catIdx = idx('category');
     const curIdx = idx('currency');
     const noteIdx = idx('notes', 'note');
@@ -1277,7 +1282,7 @@ export async function supabaseApiResponse(
         continue;
       }
       if (!Number.isFinite(rawAmt) || rawAmt <= 0) {
-        errors.push({ line: lineNum, error: 'Missing or zero amount.' });
+        errors.push({ line: lineNum, error: `Missing or zero amount (headers: ${headers.slice(0, 6).join(', ')}).` });
         continue;
       }
 
