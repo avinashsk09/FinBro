@@ -1243,26 +1243,26 @@ export async function supabaseApiResponse(
       if (!joined || /^[\s*=-]+$/.test(joined)) continue;
       if (/^(opening balance|closing balance|statement summary|total\b|generated on|end of statement|page \d)/i.test(joined)) continue;
 
-      const rawDate = (cols[dateIdx] || '').trim();
+      const rawDate = String(cols[dateIdx] ?? '').trim();
       const date = normalizeCsvDate(rawDate);
-      const title = (titleIdx >= 0 ? cols[titleIdx] : cols[0] || '').trim();
+      const title = String(titleIdx >= 0 ? (cols[titleIdx] ?? '') : (cols[0] ?? '')).trim();
       let rawAmt = 0;
       let type: 'expense' | 'income' = 'expense';
 
       if (debitIdx >= 0 || creditIdx >= 0) {
-        const deb = debitIdx >= 0 ? parseCsvAmount(cols[debitIdx] || '') : { amount: 0 };
-        const cred = creditIdx >= 0 ? parseCsvAmount(cols[creditIdx] || '') : { amount: 0 };
+        const deb = debitIdx >= 0 ? parseCsvAmount(String(cols[debitIdx] ?? '')) : { amount: 0 };
+        const cred = creditIdx >= 0 ? parseCsvAmount(String(cols[creditIdx] ?? '')) : { amount: 0 };
         if (Math.abs(deb.amount) > 0) { rawAmt = Math.abs(deb.amount); type = 'expense'; }
         else if (Math.abs(cred.amount) > 0) { rawAmt = Math.abs(cred.amount); type = 'income'; }
       }
       if (rawAmt === 0 && amountIdx >= 0) {
-        const parsedAmt = parseCsvAmount(cols[amountIdx] || '');
+        const parsedAmt = parseCsvAmount(String(cols[amountIdx] ?? ''));
         if (parsedAmt.amount !== 0) {
           rawAmt = Math.abs(parsedAmt.amount);
           if (parsedAmt.hint) {
             type = parsedAmt.hint;
           } else if (drCrIdx >= 0) {
-            const typeRaw = (cols[drCrIdx] || '').toLowerCase();
+            const typeRaw = String(cols[drCrIdx] ?? '').toLowerCase();
             type = /\b(cr|credit|income|received|deposit)\b/.test(typeRaw) ? 'income' : 'expense';
           }
         }
@@ -1281,7 +1281,7 @@ export async function supabaseApiResponse(
         continue;
       }
 
-      const curRaw = (curIdx >= 0 ? cols[curIdx] : 'INR').toUpperCase();
+      const curRaw = String(curIdx >= 0 ? (cols[curIdx] || 'INR') : 'INR').toUpperCase();
       const currency = CURRENCIES.includes(curRaw as Currency) ? (curRaw as Currency) : 'INR';
       const amount = roundMoney(Math.abs(rawAmt));
       const row = {
@@ -1290,8 +1290,8 @@ export async function supabaseApiResponse(
         title: title.slice(0, 100),
         amount,
         currency,
-        category: (catIdx >= 0 && cols[catIdx] ? cols[catIdx] : (type === 'income' ? 'Other income' : 'Other')).slice(0, 40),
-        note: (noteIdx >= 0 ? cols[noteIdx] || '' : '').slice(0, 300),
+        category: String(catIdx >= 0 && cols[catIdx] ? cols[catIdx] : (type === 'income' ? 'Other income' : 'Other')).slice(0, 40),
+        note: String(noteIdx >= 0 ? (cols[noteIdx] || '') : '').slice(0, 300),
         type,
       };
       rows.push({ ...row, importKey: makeCsvKey(row) });
