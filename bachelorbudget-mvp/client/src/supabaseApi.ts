@@ -1267,7 +1267,7 @@ export async function supabaseApiResponse(
     return json({
       code,
       expiresAt,
-      botUsername: 'FinBroBot',
+      botUsername: 'AlrFinBroBot',
     });
   }
 
