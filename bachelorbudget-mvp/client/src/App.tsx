@@ -579,11 +579,28 @@ function App() {
     try {
       const existing = expenses.find(e => e.id === id);
       if (!existing) return;
+      const merged = { ...existing, ...fields };
       const res = await api<Expense & { limitNudge?: string }>(`/transactions/${id}`, {
         method: 'PUT',
         body: JSON.stringify({
-          ...existing,
-          ...fields,
+          title: merged.title,
+          amount: merged.amount,
+          currency: merged.currency,
+          category: merged.category,
+          date: merged.date,
+          note: merged.note || '',
+          shared: Boolean(merged.shared),
+          type: merged.type || 'expense',
+          source: merged.source || 'manual',
+          people: merged.people || [],
+          payer: merged.payer || 'Me',
+          splitMethod: merged.splitMethod || 'equal',
+          shares: merged.shares || [],
+          householdId: merged.householdId ?? null,
+          accountId: merged.accountId ?? null,
+          paymentMode: merged.paymentMode || 'UPI',
+          upiApp: merged.upiApp ?? null,
+          upiReference: merged.upiReference ?? null,
         }),
       });
       if (res?.limitNudge) {
@@ -639,7 +656,6 @@ function App() {
       setWarningThreshold(settings.warningThreshold);
       if (settings.upiId !== undefined) setUpiId(settings.upiId);
       if (settings.username) setProfileName(settings.username);
-      if (settings.preferredCurrency) setCurrency(settings.preferredCurrency);
       setCategoryBudgets(budgetRows);
       setHouseholds(householdRows);
       setAccounts(accountRows);
@@ -698,12 +714,18 @@ function App() {
   useEffect(() => {
     if (!user) return;
     let active = true;
-    api<{ username: string; preferredCurrency: Currency; upiId?: string }>('/settings')
+    api<{ username: string; preferredCurrency: Currency; upiId?: string; vibe?: string; reminderEnabled?: boolean; reminderTime?: string }>('/settings')
       .then(settings => {
         if (!active) return;
         setProfileName(settings.username);
         setCurrency(settings.preferredCurrency);
-        if (settings.upiId) setUpiId(settings.upiId);
+        if (settings.upiId !== undefined) setUpiId(settings.upiId);
+        if (settings.vibe && (['College Student', 'Hostel / PG', 'First Job'] as string[]).includes(settings.vibe)) {
+          setVibe(settings.vibe as Vibe);
+          try { localStorage.setItem('bb_vibe', settings.vibe); } catch {}
+        }
+        if (typeof settings.reminderEnabled === 'boolean') setReminderEnabled(settings.reminderEnabled);
+        if (settings.reminderTime) setReminderTime(settings.reminderTime);
       })
       .catch(requestError => {
         if (active) setError(requestError instanceof Error ? requestError.message : 'Could not load your settings.');
@@ -850,7 +872,7 @@ function App() {
       title: form.title.trim(), amount: Number(form.amount), currency: form.currency, category: form.category,
       date: form.date, note: form.note.trim(), shared: form.type === 'expense' && form.shared,
       type: form.type,
-      source: 'manual',
+      source: editingExpense?.source ?? 'manual',
       paymentMode: form.paymentMode || 'UPI',
       upiApp: form.paymentMode === 'UPI' ? form.upiApp : null,
       upiReference: form.paymentMode === 'UPI' && form.upiReference.trim() ? form.upiReference.trim() : null,
@@ -986,6 +1008,7 @@ function App() {
     if (filters.category) params.set('category', filters.category);
     if (filters.currency) params.set('currency', filters.currency);
     if (filters.type) params.set('type', filters.type);
+    if (filters.paymentMode) params.set('paymentMode', filters.paymentMode);
     try {
       const response = await apiResponse(`/export.csv?${params.toString()}`);
       const blob = await response.blob();
@@ -1010,8 +1033,26 @@ function App() {
       setAccounts([]);
       setTransfers([]);
       setCategoryBudgets([]);
+      setLimits([]);
+      setPresets([]);
+      setSelectedTxIds(new Set());
       setSummary(null);
       setSettlements([]);
+      setSettlementDetails({});
+      setSupabaseStatus(null);
+      setTelegramStatus({ connected: false });
+      setTelegramCode(null);
+      setTelegramExpiry(null);
+      setProfileName('');
+      setUpiId('');
+      setMonthlyBudget(0);
+      setWarningThreshold(80);
+      setModal(null);
+      setEditingExpense(null);
+      setEditingGoal(null);
+      setUndoToast(null);
+      setNudgeToast(null);
+      setTab('Dashboard');
       setNotice('');
       setError('');
     } catch (requestError) {
@@ -2130,14 +2171,23 @@ function AuthScreen({
   connectionError: string;
   onRetry: () => void;
 }) {
-  const [registering, setRegistering] = useState(false);
+  const [authStep, setAuthStep] = useState<'choice' | 'signin' | 'signup'>('choice');
+  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const registering = authStep === 'signup';
   const strength = password ? getPasswordStrength(password) : null;
+
+  const switchMode = (next: 'choice' | 'signin' | 'signup') => {
+    setAuthStep(next);
+    setError('');
+    setPassword('');
+    setShowPassword(false);
+  };
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -2150,8 +2200,14 @@ function AuthScreen({
     try {
       const result = await api<{ user: User }>(`/auth/${registering ? 'register' : 'login'}`, {
         method: 'POST',
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ email: email.trim(), password }),
       });
+      if (registering && name.trim()) {
+        await api('/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ username: name.trim() }),
+        }).catch(() => {});
+      }
       onAuthenticated(result.user);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Could not authenticate.');
@@ -2167,87 +2223,175 @@ function AuthScreen({
           <div className="brand-icon"><Wallet size={20} /></div>
           <span>Bachelor<span className="brand-accent">Budget</span></span>
         </div>
-        <p className="auth-eyebrow">Private local account</p>
-        <h1>{registering ? 'Create your account' : 'Welcome back'}</h1>
-        <p className="auth-description">
-          {registering
-            ? 'Your financial records are private to your account.'
-            : 'Sign in to access your personal budget.'}
-        </p>
 
         {connectionError && (
-          <div className="error-banner" role="alert">
+          <div className="error-banner auth-banner" role="alert">
             <span>{connectionError}</span>
             <button className="outline-btn" type="button" onClick={onRetry}>Retry connection</button>
           </div>
         )}
-        {error && <div className="error-banner" role="alert"><span>{error}</span></div>}
 
-        <form className="auth-form" id="auth-form" onSubmit={e => void submit(e)}>
-          <label>
-            Email address
-            <input
-              id="auth-email"
-              type="email"
-              autoComplete="email"
-              required
-              maxLength={254}
-              value={email}
-              onChange={e => setEmail(e.target.value)}
-              placeholder="you@example.com"
-            />
-          </label>
-          <label>
-            Password
-            <div className="password-input">
-              <input
-                id="auth-password"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete={registering ? 'new-password' : 'current-password'}
-                required
-                minLength={8}
-                maxLength={128}
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-                placeholder={registering ? 'At least 8 characters' : 'Your password'}
-              />
+        {authStep === 'choice' ? (
+          <>
+            <p className="auth-eyebrow">FinBro &bull; Smart Money Tracker</p>
+            <h1>Track, split &amp; save smarter</h1>
+            <p className="auth-description">
+              Choose how you want to continue to access your personal budget, roommate splits, goals, and insights.
+            </p>
+
+            <div className="auth-feature-pills" aria-hidden="true">
+              <span>Smart input</span>
+              <span>UPI splits</span>
+              <span>Budgets &amp; goals</span>
+              <span>CSV &amp; cloud sync</span>
+            </div>
+
+            <div className="auth-choice-actions">
               <button
+                id="auth-choose-signup"
                 type="button"
-                id="toggle-password"
-                className="password-toggle"
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                aria-pressed={showPassword}
-                onClick={() => setShowPassword(!showPassword)}
+                className="primary-btn auth-choice-btn"
+                onClick={() => switchMode('signup')}
               >
-                {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                Create free account (Sign up)
+                <ArrowUpRight size={17} />
+              </button>
+              <button
+                id="auth-choose-signin"
+                type="button"
+                className="outline-btn auth-choice-btn"
+                onClick={() => switchMode('signin')}
+              >
+                I already have an account (Sign in)
               </button>
             </div>
-            {registering && strength && (
-              <div className="strength-indicator" aria-live="polite">
-                <div className="strength-bars">
-                  <div className={`strength-bar ${strength.level === 'weak' || strength.level === 'medium' || strength.level === 'strong' ? strength.level : ''}`} />
-                  <div className={`strength-bar ${strength.level === 'medium' || strength.level === 'strong' ? strength.level : ''}`} />
-                  <div className={`strength-bar ${strength.level === 'strong' ? strength.level : ''}`} />
+          </>
+        ) : (
+          <>
+            <div className="auth-tabs" role="tablist" aria-label="Authentication mode">
+              <button
+                type="button"
+                role="tab"
+                id="auth-tab-signup"
+                aria-selected={registering}
+                className={`auth-tab ${registering ? 'active' : ''}`}
+                onClick={() => switchMode('signup')}
+              >
+                Sign up
+              </button>
+              <button
+                type="button"
+                role="tab"
+                id="auth-tab-signin"
+                aria-selected={!registering}
+                className={`auth-tab ${!registering ? 'active' : ''}`}
+                onClick={() => switchMode('signin')}
+              >
+                Sign in
+              </button>
+            </div>
+
+            <h1>{registering ? 'Create your account' : 'Welcome back'}</h1>
+            <p className="auth-description">
+              {registering
+                ? 'Set up your private account to start tracking expenses.'
+                : 'Sign in to open your budget dashboard.'}
+            </p>
+
+            {error && <div className="error-banner auth-banner" role="alert"><span>{error}</span></div>}
+
+            <form className="auth-form" id="auth-form" onSubmit={e => void submit(e)}>
+              {registering && (
+                <label>
+                  Display name <small>(optional)</small>
+                  <input
+                    id="auth-name"
+                    type="text"
+                    autoComplete="name"
+                    maxLength={40}
+                    value={name}
+                    onChange={e => setName(e.target.value)}
+                    placeholder="e.g. Avinash"
+                  />
+                </label>
+              )}
+              <label>
+                Email address
+                <input
+                  id="auth-email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  maxLength={254}
+                  value={email}
+                  onChange={e => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                />
+              </label>
+              <label>
+                Password
+                <div className="password-input">
+                  <input
+                    id="auth-password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete={registering ? 'new-password' : 'current-password'}
+                    required
+                    minLength={8}
+                    maxLength={128}
+                    value={password}
+                    onChange={e => setPassword(e.target.value)}
+                    placeholder={registering ? 'At least 8 characters' : 'Your password'}
+                  />
+                  <button
+                    type="button"
+                    id="toggle-password"
+                    className="password-toggle"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    aria-pressed={showPassword}
+                    onClick={() => setShowPassword(!showPassword)}
+                  >
+                    {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
                 </div>
-                <span className={`strength-label ${strength.level}`}>{strength.label}</span>
-              </div>
-            )}
-          </label>
+                {registering && strength && (
+                  <div className="strength-indicator" aria-live="polite">
+                    <div className="strength-bars">
+                      <div className={`strength-bar ${strength.level === 'weak' || strength.level === 'medium' || strength.level === 'strong' ? strength.level : ''}`} />
+                      <div className={`strength-bar ${strength.level === 'medium' || strength.level === 'strong' ? strength.level : ''}`} />
+                      <div className={`strength-bar ${strength.level === 'strong' ? strength.level : ''}`} />
+                    </div>
+                    <span className={`strength-label ${strength.level}`}>{strength.label}</span>
+                  </div>
+                )}
+              </label>
 
-          <button id="auth-submit-btn" className="primary-btn auth-submit" type="submit" disabled={submitting}>
-            {submitting ? 'Please wait…' : registering ? 'Create account' : 'Sign in'}
-          </button>
-        </form>
+              <button id="auth-submit-btn" className="primary-btn auth-submit" type="submit" disabled={submitting}>
+                {submitting ? 'Please wait…' : registering ? 'Create account & open app' : 'Sign in to dashboard'}
+              </button>
+            </form>
 
-        <button
-          id="auth-switch-btn"
-          className="text-btn auth-switch"
-          type="button"
-          onClick={() => { setRegistering(!registering); setError(''); setPassword(''); }}
-        >
-          {registering ? 'Already have an account? Sign in' : 'New here? Create a free account'}
-        </button>
-        <p className="auth-footnote">Sessions last 7 days. No email or MFA configured for this local installation.</p>
+            <div className="auth-secondary-row">
+              <button
+                id="auth-back-btn"
+                className="text-btn auth-switch"
+                type="button"
+                onClick={() => switchMode('choice')}
+              >
+                &larr; Back
+              </button>
+              <button
+                id="auth-switch-btn"
+                className="text-btn auth-switch"
+                type="button"
+                onClick={() => switchMode(registering ? 'signin' : 'signup')}
+              >
+                {registering ? 'Already have an account? Sign in' : 'New here? Create a free account'}
+              </button>
+            </div>
+          </>
+        )}
+
+        <p className="auth-footnote">Private local account &bull; Sessions last 7 days.</p>
       </div>
     </main>
   );

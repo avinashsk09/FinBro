@@ -676,7 +676,7 @@ function expenseSchema(peopleDefault: string[] = []) {
     note: z.string().trim().max(300).optional().default(''),
     shared: z.boolean().optional().default(false),
     type: z.enum(['expense', 'income']).optional().default('expense'),
-    source: z.literal('manual').optional().default('manual'),
+    source: z.enum(['manual', 'csv']).optional().default('manual'),
     people: z.array(z.string().trim().min(1).max(60)).max(20).optional().default(peopleDefault),
     payer: z.string().trim().min(1).max(60).optional().default('Me'),
     splitMethod: z.enum(['equal', 'custom']).optional().default('equal'),
@@ -1266,7 +1266,7 @@ export function createApp(db: Database.Database) {
     const schema = z.object({
       monthlyBudget: nonNegativeMoneySchema.optional(),
       baseCurrency: z.literal('INR').optional(),
-      warningThreshold: z.number().int().min(50).max(99).optional().default(DEFAULT_WARNING_THRESHOLD),
+      warningThreshold: z.number().int().min(50).max(99).optional(),
       username: z.string().trim().min(1).max(40).optional(),
       preferredCurrency: currencySchema.optional(),
       upiId: z.string().trim().max(100).optional(),
@@ -1280,7 +1280,9 @@ export function createApp(db: Database.Database) {
       if (input.monthlyBudget !== undefined) {
         db.prepare("INSERT INTO settings(user_id,key,value) VALUES(?,'monthlyBudget',?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value").run(userId, String(input.monthlyBudget));
       }
-      db.prepare("INSERT INTO settings(user_id,key,value) VALUES(?,'warningThreshold',?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value").run(userId, String(input.warningThreshold));
+      if (input.warningThreshold !== undefined) {
+        db.prepare("INSERT INTO settings(user_id,key,value) VALUES(?,'warningThreshold',?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value").run(userId, String(input.warningThreshold));
+      }
       if (input.username !== undefined) {
         db.prepare("INSERT INTO settings(user_id,key,value) VALUES(?,'username',?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value").run(userId, input.username);
       }
@@ -2164,6 +2166,7 @@ export function createApp(db: Database.Database) {
       category: z.string().max(40).optional(),
       currency: currencySchema.optional(),
       type: z.enum(['expense', 'income']).optional(),
+      paymentMode: z.enum(PAYMENT_MODES).optional(),
     }).refine(filters => !filters.from || !filters.to || filters.from <= filters.to, 'Start date must not be after end date');
     const filters = respondWithValidation(filterSchema, req.query, res);
     if (!filters) return;
@@ -2174,6 +2177,7 @@ export function createApp(db: Database.Database) {
     if (filters.category) { clauses.push('e.category = ?'); params.push(filters.category); }
     if (filters.currency) { clauses.push('e.currency = ?'); params.push(filters.currency); }
     if (filters.type) { clauses.push('e.type = ?'); params.push(filters.type); }
+    if (filters.paymentMode) { clauses.push("COALESCE(e.payment_mode, 'UPI') = ?"); params.push(filters.paymentMode); }
     const rows = db.prepare(`SELECT e.id,e.title,e.amount,e.currency,e.category,e.date,e.note,e.shared,e.people,e.payer,e.split_method,e.shares,e.type,e.source,e.payment_mode,e.upi_app,e.upi_reference FROM expenses e WHERE ${clauses.join(' AND ')} ORDER BY e.date DESC,e.id DESC`)
       .all(...params) as Array<Record<string, unknown>>;
     const csvValue = (value: unknown) => {
@@ -2298,5 +2302,13 @@ function createDatabase(): Database.Database {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const db = createDatabase();
   const port = Number(process.env.PORT || 4000);
-  createApp(db).listen(port, () => console.log(`BachelorBudget API running on http://localhost:${port}`));
+  const server = createApp(db).listen(port, () => console.log(`BachelorBudget API running on http://localhost:${port}`));
+  const shutdown = () => {
+    server.close(() => {
+      try { db.close(); } catch {}
+      process.exit(0);
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
