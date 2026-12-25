@@ -3931,7 +3931,20 @@ function AccountView({
   );
 }
 
-/* ─── CSV Import Panel ─── */
+/* ─── CSV & PDF Statement Import Panel ─── */
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('Could not read PDF file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 function CsvImportPanel({ onImported }: { onImported: (count: number, duplicates: number) => void }) {
   type Preview = {
     batchToken: string;
@@ -3943,15 +3956,63 @@ function CsvImportPanel({ onImported }: { onImported: (count: number, duplicates
   const [error, setError] = useState('');
   const [working, setWorking] = useState(false);
   const [fileName, setFileName] = useState('');
+  const [pendingPdfBase64, setPendingPdfBase64] = useState('');
+  const [pdfPassword, setPdfPassword] = useState('');
+  const [needsPassword, setNeedsPassword] = useState(false);
+
+  const previewPdf = async (base64: string, password?: string) => {
+    setWorking(true);
+    setError('');
+    try {
+      const result = await api<Preview & { needsPassword?: boolean; error?: string }>('/imports/pdf/preview', {
+        method: 'POST',
+        body: JSON.stringify({ pdfBase64: base64, ...(password ? { password } : {}) }),
+      });
+      setNeedsPassword(false);
+      setPdfPassword('');
+      setPendingPdfBase64('');
+      setPreview(result);
+    } catch (requestError) {
+      const errObj = requestError as Error & { status?: number };
+      if (errObj.status === 422) {
+        setPendingPdfBase64(base64);
+        setNeedsPassword(true);
+        setError(errObj.message || 'This PDF is password-protected. Enter its password below.');
+      } else {
+        setNeedsPassword(false);
+        setPendingPdfBase64('');
+        setError(errObj.message || 'Could not read this PDF statement.');
+      }
+    } finally {
+      setWorking(false);
+    }
+  };
+
   const inspectFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
     setPreview(null);
     setError('');
-    if (file.size > 2_000_000) { setError('CSV file exceeds the 2 MB limit.'); return; }
-    setWorking(true);
+    setNeedsPassword(false);
+    setPendingPdfBase64('');
+    setPdfPassword('');
+    const isPdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
+    if (file.size > (isPdf ? 5_000_000 : 2_000_000)) {
+      setError(isPdf ? 'PDF file exceeds the 5 MB limit.' : 'CSV file exceeds the 2 MB limit.');
+      return;
+    }
     setFileName(file.name);
+    if (isPdf) {
+      try {
+        const b64 = await fileToBase64(file);
+        await previewPdf(b64);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Could not read this PDF file.');
+      }
+      return;
+    }
+    setWorking(true);
     try {
       const result = await api<Preview & { errors: Preview['errors'] }>('/imports/csv/preview', {
         method: 'POST',
@@ -3985,15 +4046,33 @@ function CsvImportPanel({ onImported }: { onImported: (count: number, duplicates
   return (
     <section className="panel csv-import-panel">
       <div className="panel-heading">
-        <div><h2>Import a bank statement</h2><p>CSV only. No bank credentials used.</p></div>
+        <div><h2>Import a bank statement</h2><p>CSV or digital PDF (PhonePe, GPay, Paytm, HDFC, SBI, ICICI…). No bank credentials used.</p></div>
         <label className="outline-btn csv-file-button">
-          {working ? 'Reading…' : 'Choose CSV file'}
-          <input type="file" accept=".csv,text/csv" disabled={working} onChange={e => void inspectFile(e)} />
+          {working ? 'Reading…' : 'Choose PDF / CSV'}
+          <input type="file" accept=".pdf,.csv,application/pdf,text/csv" disabled={working} onChange={e => void inspectFile(e)} />
         </label>
       </div>
-      <p className="field-hint">Required columns: date, description, amount, currency, category. Add a type column or use negative/positive values.</p>
+      <p className="field-hint">Supports Indian bank PDFs (including password-protected) and CSV statements. Duplicates are skipped automatically.</p>
       {fileName && <p className="field-hint">Selected: {fileName}</p>}
       {error && <div className="error-banner" role="alert">{error}</div>}
+      {needsPassword && pendingPdfBase64 && (
+        <div className="field-row" style={{ marginTop: 10, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <input
+            type="password"
+            placeholder="PDF password (never saved)"
+            value={pdfPassword}
+            onChange={e => setPdfPassword(e.target.value)}
+            style={{ flex: 1, minWidth: 200 }}
+          />
+          <button
+            className="primary-btn"
+            disabled={working || !pdfPassword.trim()}
+            onClick={() => void previewPdf(pendingPdfBase64, pdfPassword)}
+          >
+            {working ? 'Unlocking…' : 'Unlock & preview'}
+          </button>
+        </div>
+      )}
       {preview && <>
         <p className="import-summary" role="status">{preview.validCount} valid row(s) ready.</p>
         {!!preview.errors.length && <ul className="import-errors">{preview.errors.slice(0, 8).map(item => <li key={item.line}>Line {item.line}: {item.error}</li>)}</ul>}

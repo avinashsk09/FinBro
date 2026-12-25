@@ -1,4 +1,4 @@
-import { supabase, supabaseProjectId, supabaseUrl, checkClientSupabaseHealth } from './supabase';
+import { supabase, supabaseAnonKey, supabaseProjectId, supabaseUrl, checkClientSupabaseHealth } from './supabase';
 
 export type ApiErrorCtor = new (message: string, status: number) => Error & { status: number };
 
@@ -140,7 +140,7 @@ function defaultPresetsForVibe(vibe: string) {
   ];
 }
 
-// Temporary in-memory store for CSV preview batches in browser mode
+// Temporary in-memory store for CSV/PDF preview batches in browser mode
 const pendingCsvImports = new Map<string, Array<{
   line: number;
   title: string;
@@ -150,10 +150,44 @@ const pendingCsvImports = new Map<string, Array<{
   date: string;
   note: string;
   type: 'expense' | 'income';
+  paymentMode?: PaymentMode;
   importKey: string;
 }>>();
 
-function parseCsvLine(line: string): string[] {
+const MONTH_MAP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+function detectCsvDelimiter(lines: string[]): string {
+  const sample = lines.slice(0, 15);
+  let best = ',';
+  let bestScore = -1;
+  for (const delim of [',', ';', '\t']) {
+    let score = 0;
+    for (const line of sample) {
+      const count = line.split(delim).length - 1;
+      if (count >= 2) score += count;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = delim;
+    }
+  }
+  return best;
+}
+
+function parseCsvLine(line: string, delimiter = ','): string[] {
   const out: string[] = [];
   let cur = '';
   let inQuotes = false;
@@ -170,7 +204,7 @@ function parseCsvLine(line: string): string[] {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === delimiter) {
       out.push(cur.trim());
       cur = '';
     } else {
@@ -179,6 +213,76 @@ function parseCsvLine(line: string): string[] {
   }
   out.push(cur.trim());
   return out;
+}
+
+function normalizeCsvDate(raw: string): string {
+  const cleaned = raw.replace(/\uFEFF/g, '').replace(/,/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  const ok = (y: number, m: number, d: number) =>
+    y >= 2000 && y <= 2040 && m >= 1 && m <= 12 && d >= 1 && d <= 31
+      ? `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+      : '';
+
+  const ymd = cleaned.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
+  if (ymd) return ok(Number(ymd[1]), Number(ymd[2]), Number(ymd[3]));
+
+  const dmy = cleaned.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b/);
+  if (dmy) {
+    let a = Number(dmy[1]);
+    let b = Number(dmy[2]);
+    const y = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+    if (b > 12 && a <= 12) { const tmp = a; a = b; b = tmp; }
+    return ok(y, b, a);
+  }
+
+  const dMonY = cleaned.match(/^(\d{1,2})[\s\-/.]+([A-Za-z]{3,9})[\s\-/.]+(\d{2,4})\b/);
+  if (dMonY) {
+    const m = MONTH_MAP[dMonY[2].toLowerCase()];
+    const y = dMonY[3].length === 2 ? 2000 + Number(dMonY[3]) : Number(dMonY[3]);
+    if (m) return ok(y, m, Number(dMonY[1]));
+  }
+
+  const monDY = cleaned.match(/^([A-Za-z]{3,9})[\s\-/.]+(\d{1,2})[\s\-/.]+(\d{2,4})\b/);
+  if (monDY) {
+    const m = MONTH_MAP[monDY[1].toLowerCase()];
+    const y = monDY[3].length === 2 ? 2000 + Number(monDY[3]) : Number(monDY[3]);
+    if (m) return ok(y, m, Number(monDY[2]));
+  }
+  return '';
+}
+
+function parseCsvAmount(raw: string): { amount: number; hint?: 'expense' | 'income' } {
+  const text = (raw || '').trim();
+  if (!text) return { amount: 0 };
+  const lower = text.toLowerCase();
+  const isCr = /\bcr\b|\(cr\)|\bcredit\b/.test(lower);
+  const isDr = /\bdr\b|\(dr\)|\bdebit\b/.test(lower);
+  const cleaned = text.replace(/[^0-9.-]/g, '');
+  if (!cleaned || cleaned === '-' || cleaned === '.') return { amount: 0 };
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num === 0) return { amount: 0 };
+  if (isCr) return { amount: Math.abs(num), hint: 'income' };
+  if (isDr) return { amount: Math.abs(num), hint: 'expense' };
+  return { amount: num };
+}
+
+function findCsvHeaderRow(lines: string[], delimiter: string): number {
+  const limit = Math.min(lines.length, 40);
+  let bestIdx = 0;
+  let bestScore = 0;
+  for (let i = 0; i < limit; i++) {
+    const cols = parseCsvLine(lines[i], delimiter).map(h => h.toLowerCase().replace(/\s+/g, ' ').trim());
+    if (cols.length < 2) continue;
+    let score = 0;
+    if (cols.some(h => /date|txn dt|value dt|^dt$/.test(h))) score += 3;
+    if (cols.some(h => /description|narration|title|particulars|merchant|details|payee|remark|name/.test(h))) score += 2;
+    if (cols.some(h => /amount|debit|withdrawal|credit|deposit|^dr$|^cr$|value/.test(h))) score += 3;
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return bestScore >= 5 ? bestIdx : 0;
 }
 
 function makeCsvKey(row: { date: string; title: string; amount: number; currency: string; type: string }): string {
@@ -1103,62 +1207,69 @@ export async function supabaseApiResponse(
 
   // ─── CSV Import ───
   if (path === '/imports/csv/preview' && method === 'POST') {
-    const rawCsv = String(body.csv || '').trim();
+    const rawCsv = String(body.csv || '').replace(/^\uFEFF/, '').trim();
     if (!rawCsv) throw new ApiError('CSV file is empty.', 400);
+    if (rawCsv.startsWith('%PDF-') || rawCsv.startsWith('PK\u0003\u0004')) {
+      throw new ApiError('This looks like a PDF or Excel file. Please export your bank statement as .CSV and try again.', 400);
+    }
     const lines = rawCsv.split(/\r?\n/).filter(l => l.trim().length > 0);
     if (lines.length < 2) throw new ApiError('CSV needs a header row and at least one transaction row.', 400);
-    const headers = parseCsvLine(lines[0]).map(h => h.toLowerCase().trim());
+    const delimiter = detectCsvDelimiter(lines);
+    const headerIdx = findCsvHeaderRow(lines, delimiter);
+    const headers = parseCsvLine(lines[headerIdx], delimiter).map(h => h.toLowerCase().replace(/\s+/g, ' ').trim());
     const idx = (...names: string[]) => headers.findIndex(h => names.some(n => h === n || h.includes(n)));
-    const dateIdx = idx('date', 'txn date', 'value date');
-    const titleIdx = idx('description', 'narration', 'title', 'particulars', 'name', 'merchant', 'details');
-    const amountIdx = idx('amount', 'value', 'txn amount');
-    const debitIdx = idx('debit', 'withdrawal', 'dr');
-    const creditIdx = idx('credit', 'deposit', 'cr');
+    const dateIdx = idx('transaction date', 'txn date', 'value date', 'posting date', 'value dt', 'txn dt', 'date');
+    const titleIdx = idx('description', 'narration', 'particulars', 'merchant', 'payee', 'transaction details', 'details', 'title', 'remark', 'name');
+    const amountIdx = idx('txn amount', 'transaction amount', 'amount', 'value');
+    const debitIdx = idx('withdrawal', 'debit', 'dr amt', 'dr amount');
+    const creditIdx = idx('deposit', 'credit', 'cr amt', 'cr amount');
+    const drCrIdx = headers.findIndex(h => /^(dr\/?cr|cr\/?dr|debit\/?credit|type|txn type|transaction type)$/.test(h));
     const catIdx = idx('category');
     const curIdx = idx('currency');
-    const typeIdx = idx('type');
-    const noteIdx = idx('notes', 'note', 'remarks');
+    const noteIdx = idx('notes', 'note');
+
+    if (dateIdx < 0) {
+      const sample = headers.slice(0, 5).filter(Boolean).join(', ') || '(empty)';
+      throw new ApiError(`No Date column found (detected headers: ${sample}). Make sure you uploaded a .CSV bank statement.`, 400);
+    }
 
     const rows: Array<{ line: number; title: string; amount: number; currency: Currency; category: string; date: string; note: string; type: 'expense' | 'income'; importKey: string }> = [];
     const errors: Array<{ line: number; error: string }> = [];
 
-    for (let i = 1; i < lines.length; i++) {
+    for (let i = headerIdx + 1; i < lines.length; i++) {
       const lineNum = i + 1;
-      const cols = parseCsvLine(lines[i]);
-      const rawDate = (dateIdx >= 0 ? cols[dateIdx] : '').trim().slice(0, 10);
-      let date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '';
-      if (!date) {
-        const dmy = rawDate.match(/^(\d{2})[-/](\d{2})[-/](\d{2,4})$/);
-        if (dmy) {
-          const d = Number(dmy[1]);
-          const m = Number(dmy[2]);
-          const y = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
-          if (m >= 1 && m <= 12 && d >= 1 && d <= 31 && y >= 2015 && y <= 2035) {
-            date = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-          }
-        }
-      }
+      const cols = parseCsvLine(lines[i], delimiter);
+      const joined = cols.join(' ').trim();
+      if (!joined || /^[\s*=-]+$/.test(joined)) continue;
+      if (/^(opening balance|closing balance|statement summary|total\b|generated on|end of statement|page \d)/i.test(joined)) continue;
+
+      const rawDate = (cols[dateIdx] || '').trim();
+      const date = normalizeCsvDate(rawDate);
       const title = (titleIdx >= 0 ? cols[titleIdx] : cols[0] || '').trim();
       let rawAmt = 0;
       let type: 'expense' | 'income' = 'expense';
 
       if (debitIdx >= 0 || creditIdx >= 0) {
-        const deb = debitIdx >= 0 ? Number((cols[debitIdx] || '').replace(/[^0-9.-]/g, '')) : 0;
-        const cred = creditIdx >= 0 ? Number((cols[creditIdx] || '').replace(/[^0-9.-]/g, '')) : 0;
-        if (deb > 0) { rawAmt = deb; type = 'expense'; }
-        else if (cred > 0) { rawAmt = cred; type = 'income'; }
+        const deb = debitIdx >= 0 ? parseCsvAmount(cols[debitIdx] || '') : { amount: 0 };
+        const cred = creditIdx >= 0 ? parseCsvAmount(cols[creditIdx] || '') : { amount: 0 };
+        if (Math.abs(deb.amount) > 0) { rawAmt = Math.abs(deb.amount); type = 'expense'; }
+        else if (Math.abs(cred.amount) > 0) { rawAmt = Math.abs(cred.amount); type = 'income'; }
       }
       if (rawAmt === 0 && amountIdx >= 0) {
-        const parsedAmt = Number((cols[amountIdx] || '').replace(/[^0-9.-]/g, ''));
-        if (Number.isFinite(parsedAmt) && parsedAmt !== 0) {
-          rawAmt = Math.abs(parsedAmt);
-          const typeRaw = (typeIdx >= 0 ? cols[typeIdx] || '' : '').toLowerCase();
-          type = typeRaw === 'income' || typeRaw === 'credit' || typeRaw === 'cr' ? 'income' : 'expense';
+        const parsedAmt = parseCsvAmount(cols[amountIdx] || '');
+        if (parsedAmt.amount !== 0) {
+          rawAmt = Math.abs(parsedAmt.amount);
+          if (parsedAmt.hint) {
+            type = parsedAmt.hint;
+          } else if (drCrIdx >= 0) {
+            const typeRaw = (cols[drCrIdx] || '').toLowerCase();
+            type = /\b(cr|credit|income|received|deposit)\b/.test(typeRaw) ? 'income' : 'expense';
+          }
         }
       }
 
       if (!date) {
-        errors.push({ line: lineNum, error: 'Missing or invalid date (use YYYY-MM-DD or DD/MM/YYYY).' });
+        errors.push({ line: lineNum, error: `Could not read date "${rawDate.slice(0, 24)}". Use YYYY-MM-DD, DD/MM/YYYY, DD-MM-YY, or DD MMM YYYY.` });
         continue;
       }
       if (!title) {
@@ -1185,7 +1296,9 @@ export async function supabaseApiResponse(
       };
       rows.push({ ...row, importKey: makeCsvKey(row) });
     }
-    if (!rows.length) throw new ApiError('No valid transaction rows found in CSV.', 400);
+    if (!rows.length) {
+      throw new ApiError(errors[0]?.error || 'No valid transaction rows found in CSV.', 400);
+    }
     const batchToken = `sb-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     pendingCsvImports.set(batchToken, rows);
     return json({
@@ -1197,10 +1310,72 @@ export async function supabaseApiResponse(
     });
   }
 
+  if (path === '/imports/pdf/preview' && method === 'POST') {
+    const pdfBase64 = String(body.pdfBase64 || '').trim();
+    const password = typeof body.password === 'string' && body.password.length > 0 ? body.password : undefined;
+    if (!pdfBase64) throw new ApiError('PDF file is empty.', 400);
+    const { data: sessionData } = await supabase.auth.getSession();
+    const accessToken = sessionData.session?.access_token;
+    if (!accessToken) throw new ApiError('Authentication required', 401);
+
+    const fnRes = await fetch(`${supabaseUrl}/functions/v1/parse-pdf`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+        apikey: supabaseAnonKey,
+      },
+      body: JSON.stringify({ pdfBase64, ...(password ? { password } : {}) }),
+    });
+
+    const payload = (await fnRes.json().catch(() => ({}))) as {
+      rows?: Array<{
+        line: number;
+        title: string;
+        amount: number;
+        currency: Currency;
+        category: string;
+        date: string;
+        note: string;
+        type: 'expense' | 'income';
+        paymentMode?: PaymentMode;
+        importKey: string;
+      }>;
+      errors?: Array<{ line: number; error: string }>;
+      needsPassword?: boolean;
+      passwordIncorrect?: boolean;
+      error?: string;
+    };
+
+    if (payload.needsPassword || fnRes.status === 422) {
+      return json({
+        needsPassword: true,
+        passwordIncorrect: Boolean(payload.passwordIncorrect),
+        error: payload.error || 'This PDF statement is password-protected.',
+      }, 422);
+    }
+    if (!fnRes.ok) {
+      throw new ApiError(payload.error || 'Could not parse PDF statement.', fnRes.status);
+    }
+    const rows = payload.rows || [];
+    if (!rows.length) {
+      throw new ApiError(payload.errors?.[0]?.error || 'No valid transactions found in this PDF.', 400);
+    }
+    const batchToken = `sb-pdf-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    pendingCsvImports.set(batchToken, rows);
+    return json({
+      batchToken,
+      expiresAt: Date.now() + 20 * 60 * 1000,
+      validCount: rows.length,
+      errors: payload.errors || [],
+      rows: rows.map(({ importKey: _k, ...rest }) => rest),
+    });
+  }
+
   if (path === '/imports/csv/confirm' && method === 'POST') {
     const token = String(body.batchToken || '');
     const rows = pendingCsvImports.get(token);
-    if (!rows) throw new ApiError('Import preview expired. Please upload the CSV again.', 404);
+    if (!rows) throw new ApiError('Import preview expired. Please upload the file again.', 404);
     let imported = 0;
     let duplicates = 0;
     for (const r of rows) {
@@ -1213,7 +1388,7 @@ export async function supabaseApiResponse(
         date: r.date,
         note: r.note,
         type: r.type,
-        payment_mode: 'UPI',
+        payment_mode: r.paymentMode || 'UPI',
         shared: false,
         people: [],
         shares: [],
