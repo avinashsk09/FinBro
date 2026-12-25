@@ -363,6 +363,22 @@ export function shouldUseSupabaseBackend(): boolean {
   return !configuredApi;
 }
 
+// Short-lived idempotency guard so rapid double-taps never insert duplicate transactions
+const recentIdempotencyKeys = new Map<string, { ts: number; data: unknown }>();
+function getIdempotentResponse(key: string): unknown | null {
+  const entry = recentIdempotencyKeys.get(key);
+  if (entry && Date.now() - entry.ts < 8_000) return entry.data;
+  if (entry) recentIdempotencyKeys.delete(key);
+  return null;
+}
+function saveIdempotentResponse(key: string, data: unknown) {
+  recentIdempotencyKeys.set(key, { ts: Date.now(), data });
+  if (recentIdempotencyKeys.size > 100) {
+    const oldest = recentIdempotencyKeys.keys().next().value;
+    if (oldest) recentIdempotencyKeys.delete(oldest);
+  }
+}
+
 export async function supabaseApiResponse(
   rawPath: string,
   init: RequestInit | undefined,
@@ -630,6 +646,9 @@ export async function supabaseApiResponse(
       throw new ApiError('Please enter a description and positive amount.', 400);
     }
     const type = body.type === 'income' ? 'income' : 'expense';
+    const idempKey = `${user.id}:${title.toLowerCase()}:${amount.toFixed(2)}:${String(body.date || dateKeyLocal())}:${type}`;
+    const cached = getIdempotentResponse(idempKey);
+    if (cached) return json(cached, 200);
     const shared = type === 'expense' && Boolean(body.shared);
     const people = shared && Array.isArray(body.people) ? body.people.map(String).filter(Boolean) : [];
     const payer = shared ? String(body.payer || 'Me') : 'Me';
@@ -671,7 +690,9 @@ export async function supabaseApiResponse(
     if (error) throw new ApiError(error.message, 500);
     const mapped = mapExpenseRow(data as Record<string, unknown>);
     const limitNudge = type === 'expense' ? await checkCategoryLimitNudge(category, date, currency) : undefined;
-    return json({ ...mapped, limitNudge }, 201);
+    const responseData = { ...mapped, limitNudge };
+    saveIdempotentResponse(idempKey, responseData);
+    return json(responseData, 201);
   }
 
   if (path === '/transactions/batch-category' && method === 'POST') {

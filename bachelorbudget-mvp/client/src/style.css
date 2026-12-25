@@ -2662,3 +2662,196 @@ html[data-theme="light"] .glass-badge {
   body::before, body::after { animation: none; }
   .stat-card:hover, .metric-card:hover, .account-card:hover, .primary-btn:hover { transform: none; }
 }
+
+
+/* ══════════════════════════════════════════════════════════════════
+   FinBro v2.0 Craft Polish Layer
+   Command Menu · Skeletons · Swipe Toasts · View Transitions
+   Safe Area Insets · 44px Tap Targets · Tabular Nums · Balance
+   ══════════════════════════════════════════════════════════════════ */
+
+:root {
+  --radius-card: 24px;
+  --radius-control: 14px;
+  --radius-pill: 999px;
+}
+
+/* Smooth balanced headlines & readable body text */
+h1, h2, h3, .page-title, .card-title { text-wrap: balance; }
+p, .field-hint, .legal-section p { text-wrap: pretty; }
+
+/* Enforce tabular numbers on all financial values & metrics */
+.stat-value, .transaction-amount, .transaction-amount b, .account-card strong,
+.import-preview-list b, .budget-amount, .mono-font, td, time {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Smooth consistent corners */
+.panel, .stat-card, .metric-card, .card, .modal-card, .auth-card {
+  border-radius: var(--radius-card);
+}
+button, input, select, textarea {
+  border-radius: var(--radius-control);
+}
+
+/* Safe area insets for notched phones & gesture bars */
+.topbar {
+  padding-top: max(14px, env(safe-area-inset-top));
+  padding-left: max(16px, env(safe-area-inset-left));
+  padding-right: max(16px, env(safe-area-inset-right));
+}
+.mobile-nav {
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
+  padding-left: max(8px, env(safe-area-inset-left));
+  padding-right: max(8px, env(safe-area-inset-right));
+}
+.spatial-page-shell {
+  padding: max(20px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right))
+           max(24px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+}
+
+/* Bigger accessible tap targets on touch devices */
+@media (max-width: 900px) {
+  button, .outline-btn, .primary-btn, .submit-btn, .mobile-nav button, .quick-amt-chip {
+    min-height: 44px;
+  }
+  .mobile-nav button { min-width: 48px; }
+  .cmd-trigger-btn { display: none; }
+}
+
+/* Shortcut hint pills */
+.kbd-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 7px;
+  border-radius: 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+html[data-theme="light"] .kbd-pill {
+  background: rgba(15, 23, 20, 0.06);
+  border-color: rgba(15, 23, 20, 0.12);
+}
+.cmd-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Command Menu (Ctrl+K / Cmd+K) */
+.cmd-backdrop { align-items: flex-start; padding-top: 12vh; }
+.cmd-palette {
+  width: 100%;
+  max-width: 540px;
+  padding: 14px;
+  gap: 10px;
+  border-radius: 22px;
+}
+.cmd-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--glass-border);
+}
+.cmd-search-row input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: inherit;
+  font-size: 15px;
+}
+.cmd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.cmd-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+.cmd-item.active,
+.cmd-item:hover {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.32);
+  transform: translateX(3px);
+}
+.cmd-label { display: block; font-size: 14px; font-weight: 600; }
+.cmd-group { display: block; font-size: 11px; color: var(--muted); }
+
+/* Shimmer Skeleton Loaders & Blurry Chart Placeholders */
+@keyframes skeletonShimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+.shimmer {
+  background: linear-gradient(90deg, rgba(255,255,255,0.04) 25%, rgba(52,211,153,0.12) 50%, rgba(255,255,255,0.04) 75%);
+  background-size: 200% 100%;
+  animation: skeletonShimmer 1.4s ease-in-out infinite;
+}
+html[data-theme="light"] .shimmer {
+  background: linear-gradient(90deg, rgba(15,23,20,0.04) 25%, rgba(16,185,129,0.12) 50%, rgba(15,23,20,0.04) 75%);
+  background-size: 200% 100%;
+}
+.skeleton-wrap { display: flex; flex-direction: column; gap: 14px; }
+.skeleton-strip { display: flex; gap: 8px; flex-wrap: wrap; }
+.skeleton-pill { height: 30px; width: 150px; border-radius: 999px; }
+.skeleton-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.skeleton-card { height: 118px; border-radius: var(--radius-card); }
+.skeleton-chart-blur { height: 220px; border-radius: var(--radius-card); filter: blur(1px); }
+.skeleton-rows { display: flex; flex-direction: column; gap: 10px; }
+.skeleton-row { height: 56px; border-radius: 16px; }
+
+/* Swipe-to-dismiss Toasts */
+.swipe-toast {
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+  cursor: grab;
+  user-select: none;
+}
+.swipe-toast:active { cursor: grabbing; }
+.icon-dismiss {
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 6px;
+  min-width: 32px;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.toast-action { cursor: pointer; }
+
+/* Smooth View Transitions API curves */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.22s;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shimmer { animation: none; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.001ms; }
+}

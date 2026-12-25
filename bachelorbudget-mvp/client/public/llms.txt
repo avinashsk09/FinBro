@@ -1,0 +1,18 @@
+# FinBro
+
+> FinBro is a private, GenZ liquid-glass personal and roommate expense tracker for India (web + Android APK + Telegram bot). Track daily spending, split hostel/PG/flat expenses, import Kotak, HDFC, SBI, ICICI, PhonePe, Google Pay, and Paytm PDF/CSV statements (1,000+ rows in batches), and stay under budget.
+
+## Key Links
+- Web App: https://fin-bro-liart.vercel.app/
+- Privacy Policy: https://fin-bro-liart.vercel.app/privacy
+- Terms of Service: https://fin-bro-liart.vercel.app/terms
+- Sitemap: https://fin-bro-liart.vercel.app/sitemap.xml
+- Telegram Sync Bot: https://t.me/AlrFinBroBot
+
+## Core Features
+- **Instant PDF & CSV Statement Import:** Parses digital bank and UPI PDFs (including password-protected PDFs) strictly in memory — zero PDFs or passwords stored. Handles 1,000+ rows with automatic duplicate skipping and day-span metrics (`totalDays`, `activeDays`, `zeroSpendDays`, `dailyAvgSpend`).
+- **Roommate & Hostel Bill Splits:** Equal or custom splits with automatic balance netting and UPI settle helpers.
+- **Smart Capture:** Share → FinBro, Highlight → FinBro, clipboard auto-detect (OTPs, PINs, and CVVs are hard-blocked), and Telegram bot sync via `@AlrFinBroBot`.
+- **Budgets, Goals & Insights:** Monthly caps, category limits, daily safe-spend limit, streaks, and multi-currency tracking (INR, USD, EUR, GBP, AED, CAD, AUD).
+- **Security & Privacy:** Supabase Auth + strict Row Level Security (`owner_id = auth.uid()` on every user table), full JSON/CSV backup export, and permanent 1-click account deletion. No bank credentials required.
+- **Design:** Liquid Glass + Glassmorphism + Spatial 3D UI with `Syne`, `Space Grotesk`, and `JetBrains Mono` typography, supporting dark and light themes.

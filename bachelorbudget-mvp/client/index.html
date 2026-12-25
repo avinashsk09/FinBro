@@ -2,16 +2,45 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#070a08" />
-    <meta name="description" content="FinBro — A GenZ, liquid-glass personal & roommate expense tracker with instant PDF/CSV bank imports and Telegram sync." />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://fin-bro-liart.vercel.app/" />
+    <meta name="description" content="FinBro — Track daily spends, split hostel & PG bills, and import Kotak/HDFC/SBI/PhonePe/GPay PDF & CSV bank statements in seconds. Private, liquid-glass, RLS-secured." />
     <title>FinBro — Spend smarter</title>
+
+    <!-- OpenGraph & Twitter Cards -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="FinBro" />
+    <meta property="og:title" content="FinBro — Spend smarter" />
+    <meta property="og:description" content="Track daily spends, split roommate bills, sync via Telegram, and import 1,000+ bank PDF/CSV transactions in seconds." />
+    <meta property="og:url" content="https://fin-bro-liart.vercel.app/" />
+    <meta property="og:image" content="https://fin-bro-liart.vercel.app/og-image.svg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="FinBro — Spend smarter" />
+    <meta name="twitter:description" content="Private, GenZ liquid-glass expense tracker with PDF/CSV bank import & Telegram sync." />
+    <meta name="twitter:image" content="https://fin-bro-liart.vercel.app/og-image.svg" />
+
+    <!-- Fonts: Syne (Display), Space Grotesk (UI), JetBrains Mono (Tabular Nums) -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet" />
+    <style>
+      /* Instant pre-render obsidian shell before JS hydrates */
+      html, body { background: #070a08; color: #ecfdf5; margin: 0; }
+      .prerender-shell { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; font-family: system-ui, sans-serif; }
+      .prerender-logo { width: 52px; height: 52px; border-radius: 16px; background: linear-gradient(135deg, #10b981, #059669); display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 26px; color: #070a08; }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="prerender-shell">
+        <div class="prerender-logo">₹</div>
+        <div style="font-size: 22px; font-weight: 800; letter-spacing: -0.03em;">FinBro</div>
+        <div style="font-size: 13px; color: #94a3b8;">Loading your liquid-glass dashboard…</div>
+      </div>
+    </div>
+    <noscript>FinBro requires JavaScript to run. Track expenses, split bills, and import PDF/CSV bank statements privately.</noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

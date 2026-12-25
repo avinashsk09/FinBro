@@ -11,6 +11,7 @@ import { shouldUseSupabaseBackend, supabaseApiResponse, type StatementStats } fr
 import { supabase } from './supabase';
 import { PrivacyPolicyPage, TermsPage, NotFoundPage, ResetPasswordPage, OnboardingModal } from './ProductionPages';
 import { trackEvent, trackPageView } from './telemetry';
+import { CommandMenu, DashboardSkeleton, SwipeableToast, type CommandAction } from './CraftComponents';
 import {
   ResponsiveContainer,
   PieChart as RechartsPieChart,
@@ -385,6 +386,40 @@ function App() {
   const [deleteText, setDeleteText] = useState('');
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+
+  const switchTab = useCallback((nextTab: Tab) => {
+    const apply = () => setTab(nextTab);
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => void };
+    if (!reduced && typeof doc.startViewTransition === 'function') {
+      doc.startViewTransition(apply);
+    } else {
+      apply();
+    }
+  }, []);
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K (Command Menu), N (Add expense), T (Toggle theme)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen(o => !o);
+        return;
+      }
+      if (typing || cmdOpen) return;
+      if (e.key.toLowerCase() === 'n' && user) {
+        e.preventDefault();
+        setModal('expense');
+      } else if (e.key.toLowerCase() === 't' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [cmdOpen, user]);
 
   const navigateTo = useCallback((path: string) => {
     if (typeof window !== 'undefined' && window.location.pathname !== path) {
@@ -669,7 +704,20 @@ function App() {
   const toggleTheme = () => setTheme(t => t === 'dark' ? 'light' : 'dark');
 
   const refresh = useCallback(async () => {
-    setLoading(true);
+    // Stale-While-Revalidate: show cached snapshot immediately while fetching fresh cloud data
+    let usedCache = false;
+    try {
+      const cachedRaw = localStorage.getItem('finbro_swr_cache_v1');
+      if (cachedRaw && !summary) {
+        const cached = JSON.parse(cachedRaw) as { expenses?: Expense[]; summary?: Summary; month?: string; currency?: Currency };
+        if (cached.month === month && cached.currency === currency && cached.expenses && cached.summary) {
+          setExpenses(cached.expenses);
+          setSummary(cached.summary);
+          usedCache = true;
+        }
+      }
+    } catch {}
+    if (!usedCache) setLoading(true);
     try {
       const expenseRows = await api<Expense[]>('/transactions');
       setExpenses(expenseRows);
@@ -703,6 +751,11 @@ function App() {
       setTransfers(transferRows);
       setSettlements(settlementData.settlements);
       if (settlementData.details) setSettlementDetails(settlementData.details);
+      try {
+        localStorage.setItem('finbro_swr_cache_v1', JSON.stringify({
+          month, currency, expenses: expenseRows.slice(0, 100), summary: dashboard,
+        }));
+      } catch {}
       setError('');
     } catch (requestError) {
       if (requestError instanceof ApiError && requestError.status === 401) {
@@ -1113,6 +1166,7 @@ function App() {
       setMonthlyBudget(0);
       setWarningThreshold(80);
       setModal(null);
+      try { localStorage.removeItem('finbro_swr_cache_v1'); } catch {}
       setEditingExpense(null);
       setEditingGoal(null);
       setUndoToast(null);
@@ -1212,6 +1266,16 @@ function App() {
           <div className="topbar-actions">
             <button
               type="button"
+              className="outline-btn cmd-trigger-btn"
+              onClick={() => setCmdOpen(true)}
+              aria-label="Open command menu"
+              title="Command menu (Ctrl+K)"
+            >
+              <span>Search</span>
+              <kbd className="kbd-pill">Ctrl K</kbd>
+            </button>
+            <button
+              type="button"
               className="theme-toggle-btn"
               onClick={toggleTheme}
               aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
@@ -1239,19 +1303,13 @@ function App() {
         </header>
 
         {error && (
-          <div className="error-banner" role="alert">
-            <span>{error}</span>
-            <button aria-label="Dismiss error" onClick={() => setError('')}><X size={15} /></button>
-          </div>
+          <SwipeableToast kind="error" message={error} onDismiss={() => setError('')} />
         )}
         {notice && (
-          <div className="success-banner" role="status">
-            <span>{notice}</span>
-            <button aria-label="Dismiss" onClick={() => setNotice('')}><X size={15} /></button>
-          </div>
+          <SwipeableToast kind="success" message={notice} onDismiss={() => setNotice('')} />
         )}
 
-        {loading ? <div className="loading" role="status">Getting your data ready…</div> : <>
+        {loading ? <DashboardSkeleton /> : <>
           {tourOpen && <WelcomeTour onDismiss={finishTour} />}
 
           {tab === 'Dashboard' && summary && (() => {
@@ -1530,10 +1588,30 @@ function App() {
         </>}
       </main>
 
+      {/* Command Menu (Ctrl+K / Cmd+K) */}
+      <CommandMenu
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        actions={[
+          { id: 'add-tx', label: 'Add new transaction', group: 'Actions', shortcut: 'N', run: () => openNewExpense() },
+          { id: 'add-shared', label: 'Add shared roommate bill', group: 'Actions', run: () => openNewExpense(true) },
+          { id: 'tab-dash', label: 'Go to Dashboard', group: 'Navigate', run: () => switchTab('Dashboard') },
+          { id: 'tab-tx', label: 'Go to Transactions / PDF & CSV Import', group: 'Navigate', run: () => switchTab('Transactions') },
+          { id: 'tab-insights', label: 'Go to Insights', group: 'Navigate', run: () => switchTab('Insights') },
+          { id: 'tab-room', label: 'Go to Roommates', group: 'Navigate', run: () => switchTab('Roommates') },
+          { id: 'tab-budget', label: 'Go to Budget', group: 'Navigate', run: () => switchTab('Budget') },
+          { id: 'tab-settings', label: 'Go to Settings & Backup', group: 'Navigate', run: () => switchTab('Settings') },
+          { id: 'theme', label: `Switch to ${theme === 'dark' ? 'Light' : 'Dark'} mode`, group: 'Preferences', shortcut: 'T', run: toggleTheme },
+          { id: 'onboarding', label: 'Replay Welcome Onboarding', group: 'Help', run: () => setOnboardingOpen(true) },
+          { id: 'privacy', label: 'Open Privacy Policy', group: 'Legal', run: () => navigateTo('/privacy') },
+          { id: 'terms', label: 'Open Terms of Service', group: 'Legal', run: () => navigateTo('/terms') },
+        ] satisfies CommandAction[]}
+      />
+
       {/* Mobile nav */}
       <nav className="mobile-nav" aria-label="Mobile navigation">
         {NAV.map(({ name, icon: Icon }) => (
-          <button key={name} className={tab === name ? 'active' : ''} onClick={() => setTab(name)} aria-label={name}>
+          <button key={name} className={tab === name ? 'active' : ''} onClick={() => switchTab(name)} aria-label={name}>
             <Icon size={20} /><span>{name.split(' ')[0]}</span>
           </button>
         ))}
