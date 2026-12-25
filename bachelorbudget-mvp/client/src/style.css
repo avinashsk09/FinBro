@@ -2376,3 +2376,289 @@ nav { display: flex; flex-direction: column; gap: 4px; }
   .dashboard-roommates > button { width: 100%; justify-content: center; }
   .auth-card { padding: 28px 22px; }
 }
+
+
+/* ══════════════════════════════════════════════════════════════════
+   GenZ Liquid Glass + Glassmorphism + Spatial 3D UI Enhancement Layer
+   (Strictly additive — preserves all existing themes & layouts)
+   Fonts: Syne (Display) · Space Grotesk (UI) · JetBrains Mono (Nums)
+   ══════════════════════════════════════════════════════════════════ */
+
+:root {
+  --font-display: 'Syne', 'Space Grotesk', system-ui, sans-serif;
+  --font-ui: 'Space Grotesk', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  --glass-bg: rgba(14, 20, 17, 0.56);
+  --glass-bg-strong: rgba(14, 20, 17, 0.72);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+  --glass-shadow: 0 16px 40px -16px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(52, 211, 153, 0.08);
+}
+
+html[data-theme="light"] {
+  --glass-bg: rgba(255, 255, 255, 0.62);
+  --glass-bg-strong: rgba(255, 255, 255, 0.80);
+  --glass-border: rgba(16, 185, 129, 0.18);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.9), inset 0 -1px 0 rgba(16, 185, 129, 0.06);
+  --glass-shadow: 0 16px 38px -18px rgba(15, 23, 20, 0.16), 0 0 0 1px rgba(16, 185, 129, 0.10);
+}
+
+body {
+  font-family: var(--font-ui);
+  position: relative;
+  overflow-x: hidden;
+}
+
+/* Soft ambient liquid aurora glow floating behind spatial glass surfaces */
+body::before,
+body::after {
+  content: '';
+  position: fixed;
+  width: 44vw;
+  height: 44vw;
+  max-width: 560px;
+  max-height: 560px;
+  border-radius: 50%;
+  filter: blur(95px);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.24;
+  animation: auroraFloat 18s ease-in-out infinite alternate;
+}
+body::before {
+  top: -120px;
+  right: -80px;
+  background: radial-gradient(circle at 30% 30%, #34d399, #0ea5e9 55%, transparent 75%);
+}
+body::after {
+  bottom: -160px;
+  left: -90px;
+  background: radial-gradient(circle at 60% 60%, #10b981, #8b5cf6 58%, transparent 78%);
+  animation-delay: -9s;
+}
+html[data-theme="light"] body::before,
+html[data-theme="light"] body::after {
+  opacity: 0.16;
+}
+
+@keyframes auroraFloat {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(-26px, 22px, 0) scale(1.08); }
+}
+
+#root {
+  position: relative;
+  z-index: 1;
+}
+
+/* 3-Font Typographic System */
+.display-font,
+.page-title,
+.auth-card h1,
+.modal-head h2 {
+  font-family: var(--font-display);
+  letter-spacing: -0.03em;
+}
+
+.mono-font,
+.transaction-amount b,
+.stat-value,
+.account-card strong,
+.import-preview-list b {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Liquid Glass + Spatial 3D Elevation on Panels, Cards & Nav */
+.panel,
+.stat-card,
+.metric-card,
+.card,
+.auth-card,
+.modal-card,
+.spatial-glass-card {
+  background: var(--glass-bg);
+  backdrop-filter: blur(26px) saturate(165%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-specular), var(--glass-shadow);
+  transform-style: preserve-3d;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              box-shadow 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+              border-color 0.28s ease;
+}
+
+.stat-card:hover,
+.metric-card:hover,
+.account-card:hover {
+  transform: perspective(1100px) translateY(-4px) translateZ(8px) rotateX(1.2deg);
+  border-color: rgba(52, 211, 153, 0.42);
+  box-shadow: var(--glass-specular), 0 24px 48px -18px rgba(16, 185, 129, 0.28);
+}
+
+.sidebar,
+.topbar,
+.mobile-nav {
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+}
+
+/* Tactile 3D Liquid Primary Button */
+.primary-btn,
+.submit-btn {
+  background: linear-gradient(135deg, #10b981 0%, #059669 55%, #0d9488 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38),
+              0 10px 24px -8px rgba(16, 185, 129, 0.55);
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease, filter 0.2s ease;
+}
+.primary-btn:hover:not(:disabled),
+.submit-btn:hover:not(:disabled) {
+  transform: translateY(-2px) scale(1.015);
+  filter: brightness(1.06);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5),
+              0 14px 28px -8px rgba(16, 185, 129, 0.65);
+}
+
+/* Glass Badges & Day-Span Strip */
+.glass-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  backdrop-filter: blur(12px);
+}
+html[data-theme="light"] .glass-badge {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.10);
+  border-color: rgba(16, 185, 129, 0.24);
+}
+
+.days-strip-card {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+/* Spatial Pages (Privacy, Terms, 404, Reset Password, Onboarding) */
+.spatial-page-shell {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.spatial-glass-card {
+  width: 100%;
+  max-width: 720px;
+  border-radius: 26px;
+  padding: 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.legal-card { gap: 16px; }
+.legal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.legal-section h3 {
+  font-family: var(--font-display);
+  font-size: 17px;
+  margin-bottom: 4px;
+}
+.legal-section p {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.not-found-card {
+  text-align: center;
+  align-items: center;
+  max-width: 480px;
+}
+.not-found-code {
+  font-size: clamp(72px, 16vw, 120px);
+  line-height: 1;
+  background: linear-gradient(135deg, #34d399, #38bdf8, #a78bfa);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.onboarding-card { max-width: 520px; }
+.vibe-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin: 6px 0;
+}
+.vibe-pill {
+  padding: 14px 12px;
+  border-radius: 16px;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.2s ease, border-color 0.2s ease, background 0.2s ease;
+}
+.vibe-pill.active,
+.vibe-pill:hover {
+  border-color: #34d399;
+  background: rgba(16, 185, 129, 0.16);
+  transform: translateY(-2px);
+}
+.onboarding-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+}
+.onboarding-tips {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.danger-zone-box {
+  margin-top: 14px;
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  background: rgba(244, 63, 94, 0.07);
+}
+.danger-zone-box h3 {
+  font-size: 14px;
+  color: #fda4af;
+  margin-bottom: 4px;
+}
+.danger-btn {
+  padding: 10px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(244, 63, 94, 0.55);
+  background: rgba(225, 29, 72, 0.85);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+.danger-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+@media (prefers-reduced-motion: reduce) {
+  body::before, body::after { animation: none; }
+  .stat-card:hover, .metric-card:hover, .account-card:hover, .primary-btn:hover { transform: none; }
+}

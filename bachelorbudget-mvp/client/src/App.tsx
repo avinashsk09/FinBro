@@ -7,7 +7,10 @@ import {
   Trash2, TrendingUp, Users, Wallet, X,
 } from 'lucide-react';
 import { parseNaturalSpend, type ParsedExpense } from './parser.js';
-import { shouldUseSupabaseBackend, supabaseApiResponse } from './supabaseApi';
+import { shouldUseSupabaseBackend, supabaseApiResponse, type StatementStats } from './supabaseApi';
+import { supabase } from './supabase';
+import { PrivacyPolicyPage, TermsPage, NotFoundPage, ResetPasswordPage, OnboardingModal } from './ProductionPages';
+import { trackEvent, trackPageView } from './telemetry';
 import {
   ResponsiveContainer,
   PieChart as RechartsPieChart,
@@ -376,6 +379,40 @@ function App() {
   const [nightlyDismissed, setNightlyDismissed] = useState<boolean>(() => {
     return localStorage.getItem('bb_reconcile_dismissed') === today();
   });
+  const [currentPath, setCurrentPath] = useState<string>(() => (typeof window !== 'undefined' ? window.location.pathname : '/'));
+  const [emailVerified, setEmailVerified] = useState<boolean | null>(null);
+  const [verifyingMsg, setVerifyingMsg] = useState('');
+  const [deleteText, setDeleteText] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+
+  const navigateTo = useCallback((path: string) => {
+    if (typeof window !== 'undefined' && window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setCurrentPath(path);
+    trackPageView(path);
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => {
+      const p = window.location.pathname;
+      setCurrentPath(p);
+      trackPageView(p);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    if (!supabase) return;
+    const { data: sub } = supabase.auth.onAuthStateChange((event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        navigateTo('/reset-password');
+      }
+    });
+    return () => sub.subscription.unsubscribe();
+  }, [navigateTo]);
 
   const loadLimits = useCallback(async () => {
     try {
@@ -834,11 +871,35 @@ function App() {
     setAuthReady(true);
     setAuthError('');
     setError('');
+    trackEvent('auth_success');
   };
+
+  // Public legal, password reset, and custom 404 routes (work logged in or out)
+  if (currentPath === '/privacy') {
+    return <PrivacyPolicyPage onBack={() => navigateTo('/')} />;
+  }
+  if (currentPath === '/terms') {
+    return <TermsPage onBack={() => navigateTo('/')} />;
+  }
+  if (currentPath === '/reset-password') {
+    return (
+      <ResetPasswordPage
+        onSubmit={async (newPassword) => {
+          await api('/auth/update-password', { method: 'POST', body: JSON.stringify({ password: newPassword }) });
+          trackEvent('password_updated');
+        }}
+        onDone={() => navigateTo('/')}
+      />
+    );
+  }
+  if (currentPath !== '/' && currentPath !== '/index.html') {
+    return <NotFoundPage onHome={() => navigateTo('/')} />;
+  }
 
   if (!authReady) return <div className="loading" role="status">Checking your session…</div>;
   if (!user) return <AuthScreen
     onAuthenticated={completeAuthentication} connectionError={authError} onRetry={() => void checkSession()}
+    onNavigate={navigateTo}
   />;
 
   const openNewExpense = (shared = false) => {
@@ -1193,27 +1254,45 @@ function App() {
         {loading ? <div className="loading" role="status">Getting your data ready…</div> : <>
           {tourOpen && <WelcomeTour onDismiss={finishTour} />}
 
-          {tab === 'Dashboard' && summary && <Overview
-            currency={currency} month={month} summary={summary} currentBalance={currentBalance}
-            matchingAccounts={matchingAccounts.length} expenses={monthExpenses} hasAnyTransactions={expenses.length > 0}
-            hasAccounts={accounts.length > 0} householdCount={households.length}
-            sharedExpenseCount={monthExpenses.filter(e => e.shared).length}
-            onEdit={openEditExpense}
-            onDelete={deleteExpense} setTab={setTab} onAddExpense={() => openNewExpense()}
-            onSetBudget={() => setModal('budget')}
-            onOpenStatement={() => setModal('statement')}
-            presets={presets}
-            limits={limits}
-            onQuickLog={logQuickSpend}
-            onAddPreset={() => setModal('preset')}
-            onAddLimit={() => setModal('limit')}
-            onDeleteLimit={handleDeleteLimit}
-            onDismissNightly={() => {
-              setNightlyDismissed(true);
-              localStorage.setItem('bb_reconcile_dismissed', today());
-            }}
-            nightlyDismissed={nightlyDismissed}
-          />}
+          {tab === 'Dashboard' && summary && (() => {
+            const activeDaysSet = new Set(monthExpenses.filter(e => e.type !== 'income').map(e => e.date));
+            const [yr, mo] = month.split('-').map(Number);
+            const totalDaysInMonth = new Date(yr, mo, 0).getDate();
+            const daysElapsed = month === currentMonth() ? new Date().getDate() : totalDaysInMonth;
+            const activeDays = activeDaysSet.size;
+            const zeroSpendDays = Math.max(0, daysElapsed - activeDays);
+            return (
+              <>
+                <div className="days-strip-card">
+                  <span className="glass-badge mono-font">📅 {daysElapsed} / {totalDaysInMonth} days elapsed</span>
+                  <span className="glass-badge mono-font">🔥 {activeDays} spend day{activeDays === 1 ? '' : 's'}</span>
+                  <span className="glass-badge mono-font">🧘 {zeroSpendDays} zero-spend day{zeroSpendDays === 1 ? '' : 's'}</span>
+                  <span className="glass-badge mono-font">💸 Avg {money(daysElapsed > 0 ? summary.total / daysElapsed : 0, currency)}/day</span>
+                </div>
+                <Overview
+                  currency={currency} month={month} summary={summary} currentBalance={currentBalance}
+                  matchingAccounts={matchingAccounts.length} expenses={monthExpenses} hasAnyTransactions={expenses.length > 0}
+                  hasAccounts={accounts.length > 0} householdCount={households.length}
+                  sharedExpenseCount={monthExpenses.filter(e => e.shared).length}
+                  onEdit={openEditExpense}
+                  onDelete={deleteExpense} setTab={setTab} onAddExpense={() => openNewExpense()}
+                  onSetBudget={() => setModal('budget')}
+                  onOpenStatement={() => setModal('statement')}
+                  presets={presets}
+                  limits={limits}
+                  onQuickLog={logQuickSpend}
+                  onAddPreset={() => setModal('preset')}
+                  onAddLimit={() => setModal('limit')}
+                  onDeleteLimit={handleDeleteLimit}
+                  onDismissNightly={() => {
+                    setNightlyDismissed(true);
+                    localStorage.setItem('bb_reconcile_dismissed', today());
+                  }}
+                  nightlyDismissed={nightlyDismissed}
+                />
+              </>
+            );
+          })()}
 
           {tab === 'Transactions' && <>
             <TransactionView
@@ -1321,7 +1400,131 @@ function App() {
               </div>
               <StartingBalanceView accounts={accounts} onChanged={() => void refresh()} />
             </section>
+
+            <section className="panel settings-panel" style={{ marginTop: 20 }}>
+              <div className="panel-heading">
+                <div><h2>Data, Security &amp; Account</h2><p>Email verification, full JSON backups, legal docs, and permanent account deletion.</p></div>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 14 }}>
+                <span className="glass-badge mono-font">
+                  {emailVerified === false ? 'Email unverified' : '✓ Account secured (RLS)'}
+                </span>
+                <button
+                  type="button"
+                  className="outline-btn"
+                  onClick={async () => {
+                    try {
+                      const res = await api<{ verified: boolean; email: string }>('/auth/verification-status');
+                      setEmailVerified(res.verified);
+                      if (!res.verified) {
+                        await api('/auth/resend-verification', { method: 'POST', body: JSON.stringify({ email: res.email }) });
+                        setVerifyingMsg('Verification email sent! Check your inbox.');
+                      } else {
+                        setVerifyingMsg('Your email is verified!');
+                      }
+                    } catch (e) {
+                      setVerifyingMsg(e instanceof Error ? e.message : 'Could not check verification.');
+                    }
+                  }}
+                >
+                  Check / Verify Email
+                </button>
+                <button
+                  type="button"
+                  className="outline-btn"
+                  onClick={async () => {
+                    try {
+                      const res = await api<unknown>('/backup.json');
+                      const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `finbro-backup-${today()}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      setNotice('Full JSON backup downloaded!');
+                      trackEvent('backup_downloaded');
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : 'Backup failed.');
+                    }
+                  }}
+                >
+                  <Download size={14} /> Download JSON Backup
+                </button>
+                <button type="button" className="outline-btn" onClick={() => setOnboardingOpen(true)}>
+                  Replay Onboarding
+                </button>
+                <button type="button" className="text-btn" onClick={() => navigateTo('/privacy')}>Privacy Policy</button>
+                <button type="button" className="text-btn" onClick={() => navigateTo('/terms')}>Terms</button>
+              </div>
+              {verifyingMsg && <p className="field-hint">{verifyingMsg}</p>}
+
+              <div className="danger-zone-box">
+                <h3>Danger Zone · Delete account</h3>
+                <p className="field-hint">Permanently deletes your account, all transactions, budgets, goals, and Telegram link. Type <strong>DELETE</strong> to confirm.</p>
+                <div style={{ display: 'flex', gap: 10, marginTop: 10, flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    placeholder="Type DELETE"
+                    value={deleteText}
+                    onChange={e => setDeleteText(e.target.value)}
+                    style={{ maxWidth: 180 }}
+                  />
+                  <button
+                    type="button"
+                    className="danger-btn"
+                    disabled={deletingAccount || deleteText.trim() !== 'DELETE'}
+                    onClick={async () => {
+                      setDeletingAccount(true);
+                      try {
+                        await api('/account/delete', { method: 'POST', body: JSON.stringify({ confirm: 'DELETE' }) });
+                        trackEvent('account_deleted');
+                        setUser(null);
+                        setDeleteText('');
+                        navigateTo('/');
+                      } catch (e) {
+                        setError(e instanceof Error ? e.message : 'Could not delete account.');
+                      } finally {
+                        setDeletingAccount(false);
+                      }
+                    }}
+                  >
+                    {deletingAccount ? 'Deleting…' : 'Delete my account'}
+                  </button>
+                </div>
+              </div>
+            </section>
           </>}
+
+          {onboardingOpen && (
+            <OnboardingModal
+              initialVibe={vibe}
+              initialBudget={summary?.budget || 0}
+              initialCurrency={currency}
+              onSkip={() => {
+                localStorage.setItem('finbro_onboarding_done', 'true');
+                setOnboardingOpen(false);
+              }}
+              onComplete={async (data) => {
+                localStorage.setItem('finbro_onboarding_done', 'true');
+                localStorage.setItem('bb_vibe', data.vibe);
+                setVibe(data.vibe as Vibe);
+                setCurrency(data.preferredCurrency as Currency);
+                await api('/settings', {
+                  method: 'PUT',
+                  body: JSON.stringify({
+                    vibe: data.vibe,
+                    monthlyBudget: data.monthlyBudget,
+                    preferredCurrency: data.preferredCurrency,
+                    onboardingDone: true,
+                  }),
+                });
+                setOnboardingOpen(false);
+                setNotice('Welcome to FinBro! Your setup is saved.');
+                void refresh();
+              }}
+            />
+          )}
 
           <div className="rate-disclaimer">{summary?.rateNote} Original transaction amounts and currencies are always preserved.</div>
         </>}
@@ -2169,11 +2372,12 @@ function getPasswordStrength(password: string): { level: 'weak' | 'medium' | 'st
 }
 
 function AuthScreen({
-  onAuthenticated, connectionError, onRetry,
+  onAuthenticated, connectionError, onRetry, onNavigate,
 }: {
   onAuthenticated: (user: User) => void;
   connectionError: string;
   onRetry: () => void;
+  onNavigate?: (path: string) => void;
 }) {
   const [authStep, setAuthStep] = useState<'choice' | 'signin' | 'signup'>('choice');
   const [name, setName] = useState('');
@@ -2181,6 +2385,7 @@ function AuthScreen({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const registering = authStep === 'signup';
@@ -2303,6 +2508,7 @@ function AuthScreen({
             </p>
 
             {error && <div className="error-banner auth-banner" role="alert"><span>{error}</span></div>}
+            {info && <div className="success-banner auth-banner" role="status"><span>{info}</span></div>}
 
             <form className="auth-form" id="auth-form" onSubmit={e => void submit(e)}>
               {registering && (
@@ -2391,6 +2597,28 @@ function AuthScreen({
               >
                 {registering ? 'Already have an account? Sign in' : 'New here? Create a free account'}
               </button>
+              {!registering && shouldUseSupabaseBackend() && (
+                <button
+                  type="button"
+                  className="text-btn auth-switch"
+                  onClick={async () => {
+                    setError('');
+                    setInfo('');
+                    if (!email.trim() || !email.includes('@')) {
+                      setError('Enter your email above first, then tap Forgot password.');
+                      return;
+                    }
+                    try {
+                      await api('/auth/reset-password', { method: 'POST', body: JSON.stringify({ email: email.trim() }) });
+                      setInfo('Password reset link sent! Check your inbox.');
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : 'Could not send reset link.');
+                    }
+                  }}
+                >
+                  Forgot password?
+                </button>
+              )}
             </div>
           </>
         )}
@@ -2399,6 +2627,14 @@ function AuthScreen({
           {shouldUseSupabaseBackend()
             ? 'Secured by Supabase Cloud Auth • Syncs across all devices.'
             : 'Private local account • Sessions last 7 days.'}
+          {onNavigate && (
+            <>
+              {' · '}
+              <button type="button" className="text-btn" style={{ fontSize: 'inherit' }} onClick={() => onNavigate('/privacy')}>Privacy</button>
+              {' · '}
+              <button type="button" className="text-btn" style={{ fontSize: 'inherit' }} onClick={() => onNavigate('/terms')}>Terms</button>
+            </>
+          )}
         </p>
       </div>
     </main>
@@ -3949,6 +4185,7 @@ function CsvImportPanel({ onImported }: { onImported: (count: number, duplicates
   type Preview = {
     batchToken: string;
     validCount: number;
+    stats?: StatementStats | null;
     errors: Array<{ line: number; error: string }>;
     rows: Array<{ line: number; title: string; amount: number; currency: Currency; category: string; date: string; type: 'expense' | 'income' }>;
   };
@@ -3998,8 +4235,8 @@ function CsvImportPanel({ onImported }: { onImported: (count: number, duplicates
     setPendingPdfBase64('');
     setPdfPassword('');
     const isPdf = /\.pdf$/i.test(file.name) || file.type === 'application/pdf';
-    if (file.size > (isPdf ? 5_000_000 : 2_000_000)) {
-      setError(isPdf ? 'PDF file exceeds the 5 MB limit.' : 'CSV file exceeds the 2 MB limit.');
+    if (file.size > 10_000_000) {
+      setError(isPdf ? 'PDF file exceeds the 10 MB limit.' : 'CSV file exceeds the 10 MB limit.');
       return;
     }
     setFileName(file.name);
@@ -4074,19 +4311,31 @@ function CsvImportPanel({ onImported }: { onImported: (count: number, duplicates
         </div>
       )}
       {preview && <>
-        <p className="import-summary" role="status">{preview.validCount} valid row(s) ready.</p>
+        <p className="import-summary" role="status">
+          {preview.validCount.toLocaleString()} valid row(s) ready
+          {preview.stats ? ` across ${preview.stats.totalDays} day(s) (${preview.stats.firstDate} → ${preview.stats.lastDate})` : ''}.
+        </p>
+        {preview.stats && (
+          <div className="days-strip-card" style={{ marginBottom: 12 }}>
+            <span className="glass-badge mono-font">🔥 {preview.stats.activeDays} spend day(s)</span>
+            <span className="glass-badge mono-font">🧘 {preview.stats.zeroSpendDays} zero-spend day(s)</span>
+            <span className="glass-badge mono-font">💸 Avg {money(preview.stats.dailyAvgSpend, 'INR')}/day</span>
+            <span className="glass-badge mono-font">📉 Out {money(preview.stats.totalExpense, 'INR')}</span>
+            <span className="glass-badge mono-font">📈 In {money(preview.stats.totalIncome, 'INR')}</span>
+          </div>
+        )}
         {!!preview.errors.length && <ul className="import-errors">{preview.errors.slice(0, 8).map(item => <li key={item.line}>Line {item.line}: {item.error}</li>)}</ul>}
         <div className="import-preview-list">
-          {preview.rows.slice(0, 8).map(row => (
+          {preview.rows.slice(0, 12).map(row => (
             <div key={row.line}>
               <span>Line {row.line} · {row.date} · {row.title} · {row.category} · {row.type}</span>
               <b>{money(row.amount, row.currency)} {row.currency}</b>
             </div>
           ))}
         </div>
-        {preview.rows.length > 8 && <p className="field-hint">Showing 8 of {preview.rows.length} valid rows.</p>}
+        {preview.validCount > 12 && <p className="field-hint">Showing first 12 of {preview.validCount.toLocaleString()} valid rows — all {preview.validCount.toLocaleString()} will be imported in fast batches.</p>}
         <button className="primary-btn" disabled={working} onClick={() => void confirmImport()}>
-          {working ? 'Importing…' : `Confirm import (${preview.validCount})`}
+          {working ? 'Importing in batches…' : `Confirm import (${preview.validCount.toLocaleString()})`}
         </button>
       </>}
     </section>

@@ -289,6 +289,58 @@ function findCsvHeaderRow(lines: string[], delimiter: string): number {
   return bestScore >= 5 ? bestIdx : 0;
 }
 
+// Lightweight client-side rate limiter to protect auth & import endpoints from rapid double-clicks
+const rateBuckets = new Map<string, number[]>();
+function checkClientRateLimit(bucket: string, maxCalls: number, windowMs: number): boolean {
+  const now = Date.now();
+  const hits = (rateBuckets.get(bucket) || []).filter(ts => now - ts < windowMs);
+  if (hits.length >= maxCalls) return false;
+  hits.push(now);
+  rateBuckets.set(bucket, hits);
+  return true;
+}
+
+export type StatementStats = {
+  firstDate: string;
+  lastDate: string;
+  totalDays: number;
+  activeDays: number;
+  zeroSpendDays: number;
+  totalExpense: number;
+  totalIncome: number;
+  dailyAvgSpend: number;
+};
+
+function computeStatementStats(rows: Array<{ date: string; amount: number; type: 'expense' | 'income' }>): StatementStats | null {
+  if (!rows.length) return null;
+  const dates = rows.map(r => r.date).sort();
+  const firstDate = dates[0];
+  const lastDate = dates[dates.length - 1];
+  const diffMs = new Date(`${lastDate}T00:00:00Z`).getTime() - new Date(`${firstDate}T00:00:00Z`).getTime();
+  const totalDays = Math.max(1, Math.round(diffMs / 86_400_000) + 1);
+  const spendDays = new Set<string>();
+  let totalExpense = 0;
+  let totalIncome = 0;
+  for (const r of rows) {
+    if (r.type === 'income') totalIncome += r.amount;
+    else {
+      totalExpense += r.amount;
+      spendDays.add(r.date);
+    }
+  }
+  const activeDays = spendDays.size;
+  return {
+    firstDate,
+    lastDate,
+    totalDays,
+    activeDays,
+    zeroSpendDays: Math.max(0, totalDays - activeDays),
+    totalExpense: roundMoney(totalExpense),
+    totalIncome: roundMoney(totalIncome),
+    dailyAvgSpend: roundMoney(totalExpense / totalDays),
+  };
+}
+
 function makeCsvKey(row: { date: string; title: string; amount: number; currency: string; type: string }): string {
   return `csv:${row.date}:${row.title.toLowerCase().trim()}:${row.amount.toFixed(2)}:${row.currency}:${row.type}`;
 }
@@ -401,9 +453,80 @@ export async function supabaseApiResponse(
     return new Response(null, { status: 204 });
   }
 
+  if (path === '/auth/reset-password' && method === 'POST') {
+    if (!checkClientRateLimit('reset-pw', 3, 60_000)) {
+      throw new ApiError('Please wait a minute before requesting another reset email.', 429);
+    }
+    const email = String(body.email || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) throw new ApiError('Enter a valid email address.', 400);
+    const redirectTo = typeof window !== 'undefined' ? `${window.location.origin}/reset-password` : undefined;
+    const { error } = await supabase.auth.resetPasswordForEmail(email, redirectTo ? { redirectTo } : undefined);
+    if (error) throw new ApiError(error.message, 400);
+    return json({ ok: true, message: 'Password reset link sent! Check your inbox.' });
+  }
+
+  if (path === '/auth/update-password' && method === 'POST') {
+    const newPassword = String(body.password || '');
+    if (newPassword.length < 6) throw new ApiError('Password must be at least 6 characters.', 400);
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) throw new ApiError(error.message, 400);
+    return json({ ok: true });
+  }
+
+  if (path === '/auth/resend-verification' && method === 'POST') {
+    if (!checkClientRateLimit('verify-email', 2, 60_000)) {
+      throw new ApiError('Please wait a minute before resending verification email.', 429);
+    }
+    const email = String(body.email || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) throw new ApiError('Enter a valid email address.', 400);
+    const { error } = await supabase.auth.resend({ type: 'signup', email });
+    if (error) throw new ApiError(error.message, 400);
+    return json({ ok: true, message: 'Verification email sent! Check your inbox.' });
+  }
+
   // All routes below require an authenticated Supabase session
   const user = await requireUser();
   const userEmail = user.email || 'user@finbro.app';
+
+  if (path === '/auth/verification-status' && method === 'GET') {
+    return json({ verified: Boolean(user.email_confirmed_at), email: userEmail });
+  }
+
+  if (path === '/account/delete' && method === 'POST') {
+    if (String(body.confirm || '').trim() !== 'DELETE') {
+      throw new ApiError('Type DELETE to permanently delete your account.', 400);
+    }
+    const { error } = await supabase.rpc('delete_my_account');
+    if (error) throw new ApiError(error.message, 500);
+    await supabase.auth.signOut().catch(() => {});
+    return json({ ok: true });
+  }
+
+  if (path === '/backup.json' && method === 'GET') {
+    const tables = [
+      'app_accounts', 'app_households', 'app_expenses', 'app_transfers',
+      'app_settings', 'app_budgets', 'app_goals', 'app_settlement_records',
+      'app_category_limits', 'app_quick_presets',
+    ] as const;
+    const backup: Record<string, unknown> = {
+      app: 'FinBro',
+      exportedAt: new Date().toISOString(),
+      email: userEmail,
+      data: {},
+    };
+    const dataMap = backup.data as Record<string, unknown[]>;
+    await Promise.all(tables.map(async (t) => {
+      const { data } = await supabase!.from(t).select('*');
+      dataMap[t] = data || [];
+    }));
+    return new Response(JSON.stringify(backup, null, 2), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="finbro-backup-${dateKeyLocal()}.json"`,
+      },
+    });
+  }
 
   const getSettingsMap = async (): Promise<Record<string, string>> => {
     const { data, error } = await supabase!.from('app_settings').select('key,value');
@@ -463,6 +586,7 @@ export async function supabaseApiResponse(
       vibe: s.vibe || 'College Student',
       reminderEnabled: s.reminderEnabled === 'true',
       reminderTime: s.reminderTime || '21:00',
+      onboardingDone: s.onboardingDone === 'true',
     });
   }
 
@@ -480,6 +604,7 @@ export async function supabaseApiResponse(
     if (body.vibe !== undefined) rows.push({ owner_id: user.id, key: 'vibe', value: String(body.vibe).trim().slice(0, 60) });
     if (body.reminderEnabled !== undefined) rows.push({ owner_id: user.id, key: 'reminderEnabled', value: String(Boolean(body.reminderEnabled)) });
     if (body.reminderTime !== undefined) rows.push({ owner_id: user.id, key: 'reminderTime', value: String(body.reminderTime) });
+    if (body.onboardingDone !== undefined) rows.push({ owner_id: user.id, key: 'onboardingDone', value: String(Boolean(body.onboardingDone)) });
     if (rows.length) {
       const { error } = await supabase.from('app_settings').upsert(rows, { onConflict: 'owner_id,key' });
       if (error) throw new ApiError(error.message, 500);
@@ -1311,11 +1436,15 @@ export async function supabaseApiResponse(
       expiresAt: Date.now() + 20 * 60 * 1000,
       validCount: rows.length,
       errors,
-      rows: rows.map(({ importKey: _k, ...rest }) => rest),
+      stats: computeStatementStats(rows),
+      rows: rows.slice(0, 50).map(({ importKey: _k, ...rest }) => rest),
     });
   }
 
   if (path === '/imports/pdf/preview' && method === 'POST') {
+    if (!checkClientRateLimit('pdf-import', 6, 60_000)) {
+      throw new ApiError('Too many PDF reads in a minute. Please wait a moment.', 429);
+    }
     const pdfBase64 = String(body.pdfBase64 || '').trim();
     const password = typeof body.password === 'string' && body.password.length > 0 ? body.password : undefined;
     if (!pdfBase64) throw new ApiError('PDF file is empty.', 400);
@@ -1347,6 +1476,7 @@ export async function supabaseApiResponse(
         importKey: string;
       }>;
       errors?: Array<{ line: number; error: string }>;
+      stats?: StatementStats | null;
       needsPassword?: boolean;
       passwordIncorrect?: boolean;
       error?: string;
@@ -1373,7 +1503,8 @@ export async function supabaseApiResponse(
       expiresAt: Date.now() + 20 * 60 * 1000,
       validCount: rows.length,
       errors: payload.errors || [],
-      rows: rows.map(({ importKey: _k, ...rest }) => rest),
+      stats: payload.stats ?? computeStatementStats(rows),
+      rows: rows.slice(0, 50).map(({ importKey: _k, ...rest }) => rest),
     });
   }
 
@@ -1381,10 +1512,33 @@ export async function supabaseApiResponse(
     const token = String(body.batchToken || '');
     const rows = pendingCsvImports.get(token);
     if (!rows) throw new ApiError('Import preview expired. Please upload the file again.', 404);
-    let imported = 0;
+
+    // Fetch existing import_keys in pages of 1000 -> fast bulk dedup for 1000s of rows!
+    const existingKeys = new Set<string>();
+    const PAGE = 1000;
+    for (let from = 0; ; from += PAGE) {
+      const { data: keyRows, error: kErr } = await supabase
+        .from('app_expenses')
+        .select('import_key')
+        .not('import_key', 'is', null)
+        .range(from, from + PAGE - 1);
+      if (kErr || !keyRows?.length) break;
+      for (const kr of keyRows) {
+        if (kr.import_key) existingKeys.add(String(kr.import_key));
+      }
+      if (keyRows.length < PAGE) break;
+    }
+
+    const seenBatch = new Set<string>();
+    const toInsert: Array<Record<string, unknown>> = [];
     let duplicates = 0;
     for (const r of rows) {
-      const { error } = await supabase.from('app_expenses').insert({
+      if (existingKeys.has(r.importKey) || seenBatch.has(r.importKey)) {
+        duplicates++;
+        continue;
+      }
+      seenBatch.add(r.importKey);
+      toInsert.push({
         owner_id: user.id,
         title: r.title,
         amount: r.amount,
@@ -1402,12 +1556,26 @@ export async function supabaseApiResponse(
         source: 'csv',
         import_key: r.importKey,
       });
-      if (!error) imported++;
-      else if (error.code === '23505') duplicates++;
-      else throw new ApiError(error.message, 500);
+    }
+
+    let imported = 0;
+    const CHUNK = 200;
+    for (let i = 0; i < toInsert.length; i += CHUNK) {
+      const chunk = toInsert.slice(i, i + CHUNK);
+      const { error } = await supabase.from('app_expenses').insert(chunk);
+      if (!error) {
+        imported += chunk.length;
+      } else {
+        for (const item of chunk) {
+          const single = await supabase.from('app_expenses').insert(item);
+          if (!single.error) imported++;
+          else if (single.error.code === '23505') duplicates++;
+          else throw new ApiError(single.error.message, 500);
+        }
+      }
     }
     pendingCsvImports.delete(token);
-    return json({ imported, duplicates });
+    return json({ imported, duplicates, stats: computeStatementStats(rows) });
   }
 
   // ─── Supabase Status & Sync ───
